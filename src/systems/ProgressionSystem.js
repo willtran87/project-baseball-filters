@@ -217,8 +217,12 @@ export class ProgressionSystem {
     // Championship Game state (Feature 6)
     // Phases: null -> 'announced' (Day 1) -> 'gameDay' (Day 2) -> 'won'/'lost'
     this._championshipPhase = this.state.championshipPhase ?? null;
-    this._championshipInning = 0;
-    this._championshipDomainsFailed = false;
+    this._championshipInning = this.state.championshipInning ?? 0;
+    this._championshipDomainsFailed = this.state.championshipDomainsFailed ?? false;
+    this._championshipInningHandler = null;
+    if (this._championshipPhase === 'gameDay') {
+      this._attachChampionshipInningHandler();
+    }
 
     // Monthly Challenge state (Feature 9 - post-win)
     this._challengeDayCounter = this.state.challengeDayCounter ?? 0;
@@ -264,7 +268,13 @@ export class ProgressionSystem {
       this._dailyObjective = null;
       this._shownDay1Objective = true; // don't re-show on load
       // Restore championship and challenge state
+      this._detachChampionshipInningHandler();
       this._championshipPhase = this.state.championshipPhase ?? null;
+      this._championshipInning = this.state.championshipInning ?? 0;
+      this._championshipDomainsFailed = this.state.championshipDomainsFailed ?? false;
+      if (this._championshipPhase === 'gameDay') {
+        this._attachChampionshipInningHandler();
+      }
       this._challengeDayCounter = this.state.challengeDayCounter ?? 0;
       this._activeChallenge = this.state.activeChallenge ?? null;
       // Rebuild unlocked expansions from state + current rep to prevent re-notification spam
@@ -317,10 +327,11 @@ export class ProgressionSystem {
     const quality = this._lastQuality;
     const rep = this.state.reputation;
     const filterCount = this.state.filters?.length ?? 0;
+    const decayMult = this.state.challengeConstraints?.repDecayMultiplier ?? 1.0;
 
     // No filters = slow negative drift (stadium with no filtration gets worse)
     if (filterCount === 0) {
-      const newRep = Math.max(0, rep - 0.3);
+      const newRep = Math.max(0, rep - 0.3 * decayMult);
       this.state.set('reputation', Math.round(newRep * 10) / 10);
       return;
     }
@@ -330,8 +341,8 @@ export class ProgressionSystem {
     const diff = targetRep - rep;
 
     // Asymmetric drift: falls faster than it rises to punish neglect
-    const driftCoeff = diff < 0 ? 0.08 : 0.04;
-    const maxDrift = diff < 0 ? 0.8 : 0.5;
+    const driftCoeff = diff < 0 ? 0.08 * decayMult : 0.04;
+    const maxDrift = diff < 0 ? 0.8 * decayMult : 0.5;
     const drift = Math.max(-maxDrift, Math.min(maxDrift, diff * driftCoeff));
 
     if (Math.abs(drift) > 0.01) {
@@ -345,8 +356,11 @@ export class ProgressionSystem {
    * Subject to daily budgeting: max +3 positive and -5 negative per day.
    */
   _changeReputation(amount, reason) {
+    const decayMult = (amount < 0) ? (this.state.challengeConstraints?.repDecayMultiplier ?? 1.0) : 1.0;
+    const scaledAmount = amount * decayMult;
+
     // Apply daily reputation budgeting caps
-    const budgeted = this.state._budgetRepChange(amount);
+    const budgeted = this.state._budgetRepChange(scaledAmount);
     if (budgeted === 0) return;
 
     const newRep = Math.max(0, Math.min(100, this.state.reputation + budgeted));
@@ -378,14 +392,14 @@ export class ProgressionSystem {
       return;
     }
 
-    // Tick down equipment discount from off-season clearance sale
+    // Tick down equipment & market discounts from off-season
     this._tickEquipmentDiscount();
 
     this._checkUnlocks();
     this._checkExpansions();
+    this._checkStadiumOfTheYear();
     this._checkSeasonAdvance();
     this._checkWinLoseConditions();
-    this._checkStadiumOfTheYear();
     this._checkSandboxGoals();
 
     // Successful game day with good quality → small rep boost
@@ -680,12 +694,14 @@ export class ProgressionSystem {
 
   _checkSeasonAdvance() {
     const gamesPerSeason = this.state.config.gamesPerSeason ?? 80;
-    const currentDay = this.state.gameDay ?? 1;
     const currentSeason = this.state.season ?? 1;
 
-    // Check if we've passed the season boundary
-    const expectedSeason = Math.floor((currentDay - 1) / gamesPerSeason) + 1;
-    if (expectedSeason > currentSeason) {
+    // Track playable in-season days independently of off-season days so every
+    // season has a full `gamesPerSeason` (80) playable days.
+    const nextSeasonDay = (this.state.seasonDay ?? 1) + 1;
+    this.state.set('seasonDay', nextSeasonDay);
+
+    if (nextSeasonDay > gamesPerSeason) {
       // Record season profit for lose-condition tracking
       const profit = this.state.money - (this._seasonStartMoney ?? this.state.money);
       this.recordSeasonProfit(profit);
@@ -696,8 +712,8 @@ export class ProgressionSystem {
       this.state.set('offSeason', true);
       this.state.set('offSeasonDaysLeft', offSeasonDays);
 
-      // Reset Stadium of the Year counter at season end
-      this.state.set('stadiumOfTheYearDays', 0);
+      // Preserve stadiumOfTheYearDays across off-season transitions so
+      // 80-consecutive-day streaks can complete cleanly within or across seasons.
 
       // Reset off-season choices for the new off-season
       this.state.offSeasonChoices = {};
@@ -715,23 +731,39 @@ export class ProgressionSystem {
   }
 
   /**
-   * Tick down the equipment discount from off-season clearance sale.
+   * Tick down the equipment and market discounts from off-season clearance sale.
    * Runs once per in-season game day.
    */
   _tickEquipmentDiscount() {
     const choices = this.state.offSeasonChoices;
-    if (!choices || !choices.equipmentDiscountDaysLeft) return;
+    if (!choices) return;
 
-    choices.equipmentDiscountDaysLeft--;
-    if (choices.equipmentDiscountDaysLeft <= 0) {
-      choices.equipmentDiscountDaysLeft = 0;
-      if (this.state.storyFlags) {
-        this.state.storyFlags.offSeasonEquipmentDiscount = 0;
+    if (choices.equipmentDiscountDaysLeft > 0) {
+      choices.equipmentDiscountDaysLeft--;
+      if (choices.equipmentDiscountDaysLeft <= 0) {
+        choices.equipmentDiscountDaysLeft = 0;
+        if (this.state.storyFlags) {
+          this.state.storyFlags.offSeasonEquipmentDiscount = 0;
+        }
+        this.eventBus.emit('ui:message', {
+          text: 'Equipment clearance discount has expired.',
+          type: 'info',
+        });
       }
-      this.eventBus.emit('ui:message', {
-        text: 'Equipment clearance discount has expired.',
-        type: 'info',
-      });
+    }
+
+    if (choices.marketDiscountDaysLeft > 0) {
+      choices.marketDiscountDaysLeft--;
+      if (choices.marketDiscountDaysLeft <= 0) {
+        choices.marketDiscountDaysLeft = 0;
+        if (this.state.storyFlags) {
+          this.state.storyFlags.offSeasonMarketDiscount = 0;
+        }
+        this.eventBus.emit('ui:message', {
+          text: 'Warehouse shipment discount has expired.',
+          type: 'info',
+        });
+      }
     }
   }
 
@@ -764,12 +796,13 @@ export class ProgressionSystem {
     }
 
     if (daysLeft <= 0) {
-      // Off-season is over — advance season and resume play
+      // Off-season is over — advance season and resume play on seasonDay 1
       const currentSeason = this.state.season ?? 1;
       const newSeason = currentSeason + 1;
       this.state.set('offSeason', false);
       this.state.set('offSeasonDaysLeft', 0);
       this.state.set('season', newSeason);
+      this.state.set('seasonDay', 1);
 
       // Clear equipment discount day counter if active
       if (this.state.offSeasonChoices?.equipmentDiscountDaysLeft > 0) {
@@ -933,36 +966,13 @@ export class ProgressionSystem {
     const choice = event.choices[choiceIndex];
     if (!choice) return;
 
-    // Record the choice
-    if (!this.state.offSeasonChoices) {
-      this.state.offSeasonChoices = {};
-    }
-    this.state.offSeasonChoices[`event_${event.day}`] = {
-      eventName: event.name,
-      choiceLabel: choice.label,
-      effect: choice.effect,
-    };
-
-    // Also record in the follow-up tracking array for season-start consequences
-    if (!Array.isArray(this.state.offSeasonFollowUps)) {
-      this.state.offSeasonFollowUps = [];
-    }
-    this.state.offSeasonFollowUps.push({
-      eventId: event.day,
-      choiceIndex,
-      effect: choice.effect,
-      season: this.state.season ?? 1,
-    });
-
-    // Deduct cost
+    // Verify affordability BEFORE mutating offSeasonChoices or queuing follow-ups
     if (choice.cost > 0) {
-      if (this.state.money < choice.cost) {
+      if (!Number.isFinite(this.state.money) || this.state.money < choice.cost) {
         this.eventBus.emit('ui:message', {
           text: `Not enough funds! Need $${choice.cost.toLocaleString()}.`,
           type: 'warning',
         });
-        // Undo the recorded choice so they can try again
-        delete this.state.offSeasonChoices[`event_${event.day}`];
         // Re-emit the event with resume logic
         this.eventBus.emit('offseason:event', {
           ...event,
@@ -978,6 +988,27 @@ export class ProgressionSystem {
       }
       this.state.set('money', this.state.money - choice.cost);
     }
+
+    // Record the choice
+    if (!this.state.offSeasonChoices) {
+      this.state.offSeasonChoices = {};
+    }
+    this.state.offSeasonChoices[`event_${event.day}`] = {
+      eventName: event.name,
+      choiceLabel: choice.label,
+      effect: choice.effect,
+    };
+
+    // Record in the follow-up tracking array for season-start consequences
+    if (!Array.isArray(this.state.offSeasonFollowUps)) {
+      this.state.offSeasonFollowUps = [];
+    }
+    this.state.offSeasonFollowUps.push({
+      eventId: event.day,
+      choiceIndex,
+      effect: choice.effect,
+      season: this.state.season ?? 1,
+    });
 
     // Apply effects
     switch (choice.effect) {
@@ -1277,13 +1308,11 @@ export class ProgressionSystem {
     }
 
     // WIN: Major League tier triggers Championship Game event (multi-day)
+    // Day 1: announced (prep day). Day 2 (next game:newDay): advances to gameDay.
     const winConfig = this.state.config.winConditions?.softVictory ?? {};
     if (rep >= (winConfig.reputationRequired ?? 86) && !this._championshipPhase && !this.state.championshipWon) {
       this._startChampionship();
-    }
-
-    // Process active championship
-    if (this._championshipPhase) {
+    } else if (this._championshipPhase) {
       this._updateChampionship();
     }
 
@@ -1295,9 +1324,41 @@ export class ProgressionSystem {
 
   // ── Championship Game (multi-day event) ──────────────────────────
 
+  _detachChampionshipInningHandler() {
+    if (this._championshipInningHandler) {
+      this.eventBus.off('economy:inningEnd', this._championshipInningHandler);
+      this._championshipInningHandler = null;
+    }
+  }
+
+  _attachChampionshipInningHandler() {
+    this._detachChampionshipInningHandler();
+    this._championshipInningHandler = () => {
+      if (this._championshipPhase !== 'gameDay') return;
+      this._championshipInning++;
+      this.state.championshipInning = this._championshipInning;
+
+      // Check all domains above 70%
+      const health = this.state.domainHealth ?? {};
+      const allAbove70 = (health.air ?? 0) >= 70 && (health.water ?? 0) >= 70 &&
+                         (health.hvac ?? 0) >= 70 && (health.drainage ?? 0) >= 70;
+
+      if (!allAbove70) {
+        this._championshipDomainsFailed = true;
+        this.state.championshipDomainsFailed = true;
+      }
+
+      // After all 9 innings, resolve
+      if (this._championshipInning >= 9) {
+        this._resolveChampionship();
+      }
+    };
+    this.eventBus.on('economy:inningEnd', this._championshipInningHandler);
+  }
+
   /**
    * Start the Championship Game sequence.
-   * Day 1: Announcement + media coverage.
+   * Day 1: Announcement + media coverage (prep day).
    * Day 2: The championship game itself — all domains must stay >70% for 9 innings.
    */
   _startChampionship() {
@@ -1305,6 +1366,8 @@ export class ProgressionSystem {
     this._championshipInning = 0;
     this._championshipDomainsFailed = false;
     this.state.championshipPhase = 'announced';
+    this.state.championshipInning = 0;
+    this.state.championshipDomainsFailed = false;
 
     this.eventBus.emit('championship:announced');
     this.eventBus.emit('ui:message', {
@@ -1326,7 +1389,9 @@ export class ProgressionSystem {
       this._championshipPhase = 'gameDay';
       this.state.championshipPhase = 'gameDay';
       this._championshipInning = 0;
+      this.state.championshipInning = 0;
       this._championshipDomainsFailed = false;
+      this.state.championshipDomainsFailed = false;
 
       // Apply championship game modifiers
       this.state.storyFlags = this.state.storyFlags ?? {};
@@ -1344,26 +1409,7 @@ export class ProgressionSystem {
         type: 'achievement',
       });
 
-      // Listen for inning updates during championship
-      this._championshipInningHandler = (data) => {
-        if (this._championshipPhase !== 'gameDay') return;
-        this._championshipInning++;
-
-        // Check all domains above 70%
-        const health = this.state.domainHealth ?? {};
-        const allAbove70 = (health.air ?? 0) >= 70 && (health.water ?? 0) >= 70 &&
-                           (health.hvac ?? 0) >= 70 && (health.drainage ?? 0) >= 70;
-
-        if (!allAbove70) {
-          this._championshipDomainsFailed = true;
-        }
-
-        // After all 9 innings, resolve
-        if (this._championshipInning >= 9) {
-          this._resolveChampionship();
-        }
-      };
-      this.eventBus.on('economy:inningEnd', this._championshipInningHandler);
+      this._attachChampionshipInningHandler();
 
     } else if (this._championshipPhase === 'gameDay') {
       // If we hit a new day without resolving (shouldn't happen normally), resolve
@@ -1376,10 +1422,7 @@ export class ProgressionSystem {
    */
   _resolveChampionship() {
     // Clean up listener
-    if (this._championshipInningHandler) {
-      this.eventBus.off('economy:inningEnd', this._championshipInningHandler);
-      this._championshipInningHandler = null;
-    }
+    this._detachChampionshipInningHandler();
 
     // Clear championship modifiers
     if (this.state.storyFlags) {
@@ -1387,11 +1430,15 @@ export class ProgressionSystem {
     }
     this.state.championshipStressMultiplier = 1.0;
     this.state.championshipAttendanceOverride = false;
+    this._championshipInning = 0;
+    this.state.championshipInning = 0;
 
     if (this._championshipDomainsFailed) {
       // Championship lost — can try again when conditions are met
       this._championshipPhase = null;
       this.state.championshipPhase = null;
+      this._championshipDomainsFailed = false;
+      this.state.championshipDomainsFailed = false;
 
       this.eventBus.emit('championship:lost');
       this.eventBus.emit('ui:message', {
@@ -1404,6 +1451,8 @@ export class ProgressionSystem {
       this.state.championshipPhase = 'won';
       this.state.championshipWon = true;
       this.state.championshipHosted = true;
+      this._championshipDomainsFailed = false;
+      this.state.championshipDomainsFailed = false;
       this._challengeDayCounter = 0;
       this.state.challengeDayCounter = 0;
 
@@ -1419,6 +1468,38 @@ export class ProgressionSystem {
       // Initialize sandbox goals
       this.initSandboxGoals();
     }
+  }
+
+  /**
+   * Normalize a challenge definition (supporting both gameConfig `modifier` and
+   * fallback `constraint`/`value` shapes) into active runtime constraints.
+   */
+  _buildChallengeConstraints(chosen) {
+    const constraints = { ...(chosen.modifier ?? {}) };
+    if (chosen.constraint) {
+      const constraintToModifier = {
+        economyMultiplier: 'incomeMultiplier',
+        weatherFrequency: 'weatherFrequencyMultiplier',
+        noRepairs: 'repairsDisabled',
+        noEmergencyRepairs: 'emergencyRepairsDisabled',
+        staffLevelCap: 'staffLevelCap',
+        repDecayMultiplier: 'repDecayMultiplier',
+        filterCostMultiplier: 'filterCostMultiplier',
+        maxStaff: 'maxStaff',
+        maxFilters: 'maxFilters',
+      };
+      const modKey = constraintToModifier[chosen.constraint] ?? chosen.constraint;
+      if (constraints[modKey] === undefined) {
+        constraints[modKey] = chosen.value;
+      }
+      constraints.type = chosen.constraint;
+      constraints.value = chosen.value;
+    } else {
+      const firstKey = Object.keys(constraints)[0] ?? null;
+      constraints.type = firstKey;
+      constraints.value = firstKey ? constraints[firstKey] : null;
+    }
+    return constraints;
   }
 
   // ── Monthly Challenges (post-win) ────────────────────────────────
@@ -1442,6 +1523,7 @@ export class ProgressionSystem {
       if (breached) {
         this._activeChallenge.failed = true;
         this.state.activeChallenge = { ...this._activeChallenge };
+        this.state.challengeConstraints = null;
         this.eventBus.emit('challenge:failed', this._activeChallenge);
         this.eventBus.emit('ui:message', {
           text: `CHALLENGE FAILED: "${this._activeChallenge.name}" -- constraint breached!`,
@@ -1456,6 +1538,7 @@ export class ProgressionSystem {
       if (met) {
         this._activeChallenge.completed = true;
         this.state.activeChallenge = { ...this._activeChallenge };
+        this.state.challengeConstraints = null;
         const points = this._activeChallenge.prestigeReward ?? 1;
 
         // Track in completed list
@@ -1498,11 +1581,8 @@ export class ProgressionSystem {
         };
         this.state.activeChallenge = { ...this._activeChallenge };
 
-        // Apply challenge constraint flags to state for other systems to check
-        this.state.challengeConstraints = {
-          type: chosen.constraint,
-          value: chosen.value,
-        };
+        // Apply normalized challenge constraint flags to state for all game systems to enforce
+        this.state.challengeConstraints = this._buildChallengeConstraints(chosen);
 
         // Special setup for speed_run: drop rep to 50
         if (chosen.id === 'speed_run') {

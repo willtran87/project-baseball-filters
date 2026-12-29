@@ -497,14 +497,12 @@ export class ContractPanel {
       `<span style="color:#ff8800">+10% quality req:</span> ${Math.floor(currentQualityReq * 100)}% -> ${Math.floor(newQualityReq * 100)}%<br><br>` +
       `Accept new terms or decline to keep original terms?`,
       () => {
-        // Accept renegotiation: apply new terms and renew
-        active.boostedPay = newPay;
-
+        // Compute renewal fee and verify affordability BEFORE mutating contract terms
         const effectiveDuration = active.shorterDuration ?? def.durationGames;
         const totalValue = newPay * effectiveDuration;
         const renewalFee = Math.floor(totalValue * 0.10);
 
-        if (this.state.money < renewalFee) {
+        if (!Number.isFinite(this.state.money) || this.state.money < renewalFee) {
           this.eventBus.emit('ui:message', {
             text: `Not enough money for renegotiation fee! Need $${renewalFee.toLocaleString()}.`,
             type: 'warning',
@@ -513,6 +511,7 @@ export class ContractPanel {
         }
 
         this.state.set('money', this.state.money - renewalFee);
+        active.boostedPay = newPay;
 
         // Extend the contract by its original duration
         if (active.shorterDuration != null) {

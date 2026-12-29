@@ -104,17 +104,22 @@ export class MiniGame {
    */
   _calcSkipCost(filter) {
     const config = this.state.config ?? {};
-    const systems = config.systems ?? {};
+    const systems = config.filtrationSystems ?? config.systems ?? {};
     const domainDef = systems[filter.domain];
     const compDef = domainDef?.components?.[filter.componentType];
     const tierDef = compDef?.tiers?.find(t => t.tier === filter.tier);
     const baseCost = tierDef ? Math.floor(tierDef.cost * 0.3) : 150;
-    const emergencyMult = config.economy?.emergencyRepairMultiplier ?? 2.5;
+    let emergencyMult = config.economy?.emergencyRepairMultiplier ?? 2.5;
+    if ((this.state.purchasedExpansions ?? []).some(p => p.key === 'emergencyResponseCenter')) {
+      emergencyMult *= 0.75;
+    }
     const isBroken = filter.condition <= 0;
     const rawCost = isBroken ? Math.floor(baseCost * emergencyMult) : baseCost;
     const diffKey = this.state.difficulty ?? 'veteran';
     const diffMult = config.difficulty?.[diffKey]?.repairCostMultiplier ?? 1.0;
-    const repairCost = Math.floor(rawCost * diffMult);
+    const staffRepairMult = this.state.staffRepairMultipliers?.[filter.domain] ?? 1;
+    const tempDiscount = this.state.storyFlags?._tempRepairDiscount ? 0.5 : 1.0;
+    const repairCost = Math.floor(rawCost * diffMult * tempDiscount / staffRepairMult);
     // 10% surcharge for skipping
     return Math.ceil(repairCost * 1.1);
   }
@@ -253,6 +258,7 @@ export class MiniGame {
       if (this._filter) {
         this._filter.condition = this._filter.maxCondition;
         this._filter.efficiency = 1.0;
+        this.state.repairsCompleted = (this.state.repairsCompleted ?? 0) + 1;
         this.eventBus.emit('filter:repaired', this._filter);
       }
       // +5 XP to assigned worker
@@ -303,16 +309,31 @@ export class MiniGame {
 
   /**
    * Skip the mini-game (normal repair + 10% surcharge).
+   * Refuses skip if player cannot afford skip cost or repairs are disabled.
    */
   _skip() {
-    // Deduct the skip surcharge (the extra 10% on top of normal repair)
+    if (this.state.challengeConstraints?.repairsDisabled) {
+      this.eventBus.emit('ui:message', { text: 'Repairs are disabled during the active challenge!', type: 'warning' });
+      return;
+    }
+    if (this._filter && this._filter.condition <= 0 && this.state.challengeConstraints?.emergencyRepairsDisabled) {
+      this.eventBus.emit('ui:message', { text: 'Emergency repairs are disabled during the active challenge!', type: 'warning' });
+      return;
+    }
     if (this._skipCost > 0) {
-      this.state.money = Math.max(0, this.state.money - this._skipCost);
+      if (!Number.isFinite(this.state.money) || this.state.money < this._skipCost) {
+        this.eventBus.emit('ui:message', {
+          text: `Not enough money to skip repair! Need $${this._skipCost.toLocaleString()}.`,
+          type: 'warning',
+        });
+        return;
+      }
+      this.state.set('money', this.state.money - this._skipCost);
     }
     // Streak resets on skip
     this.state.miniGameStreak = 0;
 
-    this.eventBus.emit('minigame:skipped', { filter: this._filter, skipCost: this._skipCost });
+    this.eventBus.emit('minigame:skipped', { filter: this._filter, skipCost: this._skipCost, paid: true });
     this._destroy();
   }
 
@@ -472,103 +493,113 @@ export class MiniGame {
       { connections: [1, 1, 1, 1], name: 'cross' },
     ];
 
-    // Generate a solvable path then fill rest with random
-    // Simple approach: create path from left column to right column
+    // Generate a guaranteed solvable path from (mid, 0) to (mid, gridSize - 1)
     const path = this._generatePipePath(gridSize);
+    const mid = Math.floor(gridSize / 2);
 
     for (let r = 0; r < gridSize; r++) {
       grid[r] = [];
       for (let c = 0; c < gridSize; c++) {
         const pathInfo = path.find(p => p.r === r && p.c === c);
-        let piece;
         if (pathInfo) {
-          piece = { ...pathInfo.piece };
+          grid[r][c] = { connections: [...pathInfo.piece.connections], name: pathInfo.piece.name };
         } else {
           // Random non-path piece
           const type = pieceTypes[Math.floor(Math.random() * pieceTypes.length)];
-          piece = { connections: [...type.connections], name: type.name };
+          grid[r][c] = { connections: [...type.connections], name: type.name };
         }
-        // Randomly rotate for initial puzzle state
-        const rotations = Math.floor(Math.random() * 4);
-        for (let i = 0; i < rotations; i++) {
-          piece.connections = this._rotatePipe(piece.connections);
-        }
-        grid[r][c] = piece;
       }
     }
 
     this._mg = {
       grid,
       gridSize,
-      sourceRow: Math.floor(gridSize / 2),
-      drainRow: Math.floor(gridSize / 2),
+      sourceRow: mid,
+      drainRow: mid,
       timer: params.timer,
       maxTimer: params.timer,
       waterLevel: 0,
       solved: false,
     };
+
+    // Sanity-verify the unscrambled board is solvable via BFS; fall back to straight line if ever needed
+    if (!this._checkPipeSolved()) {
+      for (let c = 0; c < gridSize; c++) {
+        grid[mid][c] = { connections: [0, 1, 0, 1], name: 'straight' };
+      }
+    }
+
+    // Now scramble rotations of every tile (every path tile remains rotatable back to its solved orientation)
+    for (let r = 0; r < gridSize; r++) {
+      for (let c = 0; c < gridSize; c++) {
+        const rotations = Math.floor(Math.random() * 4);
+        for (let i = 0; i < rotations; i++) {
+          grid[r][c].connections = this._rotatePipe(grid[r][c].connections);
+        }
+      }
+    }
+
+    // Ensure the scrambled board isn't trivially pre-solved on start
+    if (this._checkPipeSolved()) {
+      const target = path[Math.min(1, path.length - 1)] ?? { r: mid, c: 0 };
+      grid[target.r][target.c].connections = this._rotatePipe(grid[target.r][target.c].connections);
+    }
+
     this._setInstructions('Click pipes to rotate. Connect source to drain!');
   }
 
   _generatePipePath(size) {
-    // Simple path: go across from (mid, 0) to (mid, size-1)
-    // with some random vertical jogs
-    const path = [];
-    let r = Math.floor(size / 2);
-    const mid = r;
+    // Carve a guaranteed self-avoiding path from (mid, 0) entering from left
+    // to (mid, size - 1) exiting to right.
+    const mid = Math.floor(size / 2);
+    const cells = [];
+    let r = mid;
 
     for (let c = 0; c < size; c++) {
-      // Determine needed connections based on movement
-      const fromLeft = c > 0;
-      const toRight = c < size - 1;
-
-      // Occasionally jog vertically
-      let nextR = r;
-      if (c > 0 && c < size - 1 && Math.random() < 0.3) {
-        nextR = Math.max(0, Math.min(size - 1, r + (Math.random() < 0.5 ? 1 : -1)));
+      let targetR = r;
+      if (c === 0) {
+        targetR = mid;
+      } else if (c === size - 1) {
+        // Must route back to drainRow = mid in the final column
+        targetR = mid;
+      } else if (Math.random() < 0.55) {
+        const delta = Math.random() < 0.5 ? 1 : -1;
+        targetR = Math.max(0, Math.min(size - 1, r + delta));
       }
 
-      if (nextR !== r && c < size - 1) {
-        // Need a turn piece at current position
-        const goDown = nextR > r;
-        const connections = [0, 0, 0, 0];
-        if (fromLeft) connections[3] = 1; // left
-        if (goDown) connections[2] = 1;   // bottom
-        else connections[0] = 1;          // top
-        path.push({ r, c, piece: { connections, name: 'elbow' } });
-
-        // Vertical segment
-        r = nextR;
-        const vConn = [0, 0, 0, 0];
-        if (goDown) vConn[0] = 1; // top
-        else vConn[2] = 1;        // bottom
-        vConn[1] = 1;             // right (continue)
-        path.push({ r, c: c, piece: { connections: vConn, name: 'elbow' } });
-        // Remove duplicate column entry — just use the turn
-        path.pop();
-
-        const conn2 = [0, 0, 0, 0];
-        if (goDown) conn2[0] = 1; else conn2[2] = 1;
-        conn2[1] = 1; // right
-        path.push({ r, c, piece: { connections: conn2, name: 'elbow' } });
-      } else {
-        // Straight horizontal
-        const connections = [0, 0, 0, 0];
-        if (fromLeft) connections[3] = 1;
-        if (toRight) connections[1] = 1;
-        // Source/drain edge pieces
-        if (c === 0) connections[3] = 1;
-        if (c === size - 1) connections[1] = 1;
-        path.push({ r, c, piece: { connections, name: 'straight' } });
+      // Walk vertically within column c from r to targetR (no cell is ever revisited)
+      cells.push({ r, c });
+      while (r !== targetR) {
+        r += targetR > r ? 1 : -1;
+        cells.push({ r, c });
       }
     }
 
-    // De-duplicate: keep last entry per (r,c)
-    const map = new Map();
-    for (const p of path) {
-      map.set(`${p.r},${p.c}`, p);
+    // Derive exact [top, right, bottom, left] connections from consecutive cells
+    const conns = cells.map(() => [0, 0, 0, 0]);
+    conns[0][3] = 1; // source enters from left at (mid, 0)
+    conns[cells.length - 1][1] = 1; // drain exits to right at (mid, size - 1)
+
+    for (let i = 0; i < cells.length - 1; i++) {
+      const a = cells[i];
+      const b = cells[i + 1];
+      const dr = b.r - a.r;
+      const dc = b.c - a.c;
+      if (dr === -1 && dc === 0) { conns[i][0] = 1; conns[i + 1][2] = 1; }
+      else if (dr === 1 && dc === 0) { conns[i][2] = 1; conns[i + 1][0] = 1; }
+      else if (dc === 1 && dr === 0) { conns[i][1] = 1; conns[i + 1][3] = 1; }
+      else if (dc === -1 && dr === 0) { conns[i][3] = 1; conns[i + 1][1] = 1; }
     }
-    return [...map.values()];
+
+    return cells.map((cell, i) => {
+      const c = conns[i];
+      const isStraight = (c[0] && c[2] && !c[1] && !c[3]) || (c[1] && c[3] && !c[0] && !c[2]);
+      return {
+        r: cell.r,
+        c: cell.c,
+        piece: { connections: c, name: isStraight ? 'straight' : 'elbow' },
+      };
+    });
   }
 
   _rotatePipe(connections) {

@@ -17,6 +17,7 @@ import { runRivalTests } from './rival.test.js';
 import { runMediaTests } from './media.test.js';
 import { runSaveLoadTests } from './saveload.test.js';
 import { runGameLoopTests } from './gameloop.test.js';
+import { runPhase2RegressionTests } from './phase2Regressions.test.js';
 
 reset();
 
@@ -40,6 +41,9 @@ runStaffTests();
 runResearchTests();
 runRivalTests();
 runMediaTests();
+
+// Phase 2 stability regressions (BF-01..BF-08)
+runPhase2RegressionTests();
 
 const results = summary();
 

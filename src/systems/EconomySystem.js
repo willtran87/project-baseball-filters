@@ -12,6 +12,7 @@ export class EconomySystem {
     this.eventBus = eventBus;
     this._inningTimer = 0;
     this._lastQuality = 0.5;
+    this._dailyNetProfit = 0;
 
     this.eventBus.on('filtration:quality', (data) => {
       this._lastQuality = data.avgEfficiency;
@@ -35,9 +36,10 @@ export class EconomySystem {
       }
     });
 
-    // Reset inning timer on load to avoid stale accumulator
+    // Reset inning timer and daily profit accumulator on load
     this.eventBus.on('state:loaded', () => {
       this._inningTimer = 0;
+      this._dailyNetProfit = 0;
     });
 
     // Process loan repayments at the start of each new game day
@@ -269,8 +271,11 @@ export class EconomySystem {
     // Market condition multiplier (boom/normal/recession)
     const marketRevMult = this.state.marketMultiplier ?? 1.0;
 
+    // Monthly challenge income multiplier (e.g., Budget Crunch = 0.5)
+    const challengeIncomeMult = this.state.challengeConstraints?.incomeMultiplier ?? 1.0;
+
     // Per-inning share of total game revenue
-    const gameIncome = (ticketIncome + concessionIncome + sponsorIncome) * revenueMultiplier * consequenceRevMod * earlyBoost * difficultyIncomeMult * (1 + expansionRevBoost) * marketRevMult;
+    const gameIncome = (ticketIncome + concessionIncome + sponsorIncome) * revenueMultiplier * consequenceRevMod * earlyBoost * difficultyIncomeMult * (1 + expansionRevBoost) * marketRevMult * challengeIncomeMult;
     const inningIncome = Math.floor(gameIncome / innings);
 
     // Operating cost reduction from purchased expansions (e.g., Underground Hub)
@@ -290,6 +295,7 @@ export class EconomySystem {
     const totalExpenses = Math.floor((maintenance + staffCost + energyCost) * difficultyExpenseMult * (1 - expansionCostReduction) * hankCostMult * marketCostMult);
 
     const netIncome = inningIncome - totalExpenses;
+    this._dailyNetProfit += netIncome;
 
     this.state.set('income', inningIncome);
     this.state.set('expenses', totalExpenses);
@@ -304,9 +310,9 @@ export class EconomySystem {
       inning = 1;
       nextDay += 1;
 
-      // End-of-game-day income summary for player feedback
-      // Use netIncome (already computed above) * innings for the daily total
-      const dayProfit = netIncome * innings;
+      // End-of-game-day income summary using actual accumulated daily net profit
+      const dayProfit = this._dailyNetProfit;
+      this._dailyNetProfit = 0;
       if (dayProfit > 0) {
         this.eventBus.emit('ui:message', {
           text: `Game Day ${this.state.gameDay} complete! Net profit: +$${dayProfit.toLocaleString()}`,
@@ -369,9 +375,13 @@ export class EconomySystem {
         else if (staff.morale < 30) moraleMult = 0.9;
 
         // Specialization modifier: general = 1.0x, specialist = 1.15x, expert (level 5+) = 1.25x
+        const levelCap = this.state.challengeConstraints?.staffLevelCap;
+        const effectiveLevel = (typeof levelCap === 'number' && levelCap > 0)
+          ? Math.min(staff.level ?? 1, levelCap)
+          : (staff.level ?? 1);
         let specMult = 1.0;
-        if (staff.specialization) {
-          if (staff.level >= 5) {
+        if (staff.specialization && effectiveLevel >= 3) {
+          if (effectiveLevel >= 5) {
             specMult = 1.25;
           } else {
             specMult = 1.15;
@@ -487,6 +497,7 @@ export class EconomySystem {
 
     // Research: hotWaterCostReduction — reduce water domain filter energy costs
     const hotWaterCostReduction = this.state.researchEffects?.hotWaterCostReduction ?? 0;
+    let effectiveFilterEnergy = filterEnergy;
     if (hotWaterCostReduction > 0) {
       let waterEnergy = 0;
       let nonWaterEnergy = 0;
@@ -500,8 +511,7 @@ export class EconomySystem {
           nonWaterEnergy += scaled;
         }
       }
-      const reducedWaterEnergy = waterEnergy * (1 - hotWaterCostReduction);
-      return Math.floor((base + nonWaterEnergy + reducedWaterEnergy) * energyMultiplier * attEnergyMult * peakMult);
+      effectiveFilterEnergy = nonWaterEnergy + waterEnergy * (1 - hotWaterCostReduction);
     }
 
     // Research: riskOfAIQuirks — small energy cost increase
@@ -515,7 +525,7 @@ export class EconomySystem {
     else if (elecHealth < 20) elecMult = 1.30;   // failing grid: +30%
     else if (elecHealth < 40) elecMult = 1.15;   // degraded grid: +15%
 
-    return Math.floor((base + filterEnergy) * energyMultiplier * attEnergyMult * peakMult * aiQuirksMult * elecMult);
+    return Math.floor((base + effectiveFilterEnergy) * energyMultiplier * attEnergyMult * peakMult * aiQuirksMult * elecMult);
   }
 
   /**

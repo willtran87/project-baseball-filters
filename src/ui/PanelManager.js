@@ -186,7 +186,10 @@ export class PanelManager {
       const statusColor = statusColors[status] || '#888';
 
       const repairCost = tierDef ? Math.floor(tierDef.cost * 0.3) : 0;
-      const emergencyMult = state.config.economy?.emergencyRepairMultiplier ?? 2.5;
+      let emergencyMult = state.config.economy?.emergencyRepairMultiplier ?? 2.5;
+      if ((state.purchasedExpansions ?? []).some(p => p.key === 'emergencyResponseCenter')) {
+        emergencyMult *= 0.75;
+      }
       const actualRepairCost = filter.condition <= 0 ? Math.floor(repairCost * emergencyMult) : repairCost;
 
       el.innerHTML = `
@@ -320,13 +323,18 @@ export class PanelManager {
           if (!tier1) continue;
           const bonusVal = tier1.qualityBonus ?? tier1.comfortBonus ?? tier1.integrityBonus ?? 0;
           const bonusLabel = domainDef.metricName ?? 'Bonus';
+          const challengeCostMult = state.challengeConstraints?.filterCostMultiplier ?? 1.0;
+          const marketDiscount = state.storyFlags?.offSeasonMarketDiscount > 0 ? state.storyFlags.offSeasonMarketDiscount : 0;
+          let displayCost = tier1.cost;
+          if (marketDiscount > 0) displayCost = Math.floor(displayCost * (1 - marketDiscount / 100));
+          if (challengeCostMult !== 1.0) displayCost = Math.round(displayCost * challengeCostMult);
           options.push({
             domain: domainKey,
             componentType: compKey,
             tier: 1,
             name: tier1.name,
             brand: tier1.brand ?? '',
-            cost: tier1.cost,
+            cost: displayCost,
             domainName: domainDef.name,
             domainColor: domainDef.color ?? '#888',
             lifespan: tier1.lifespanGames ?? 10,

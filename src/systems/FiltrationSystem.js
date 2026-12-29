@@ -25,6 +25,8 @@ export class FiltrationSystem {
     this.state = state;
     this.eventBus = eventBus;
     this._brokenSet = new Set(); // track which filters have already fired broken event
+    this._cascadeElapsed = 0;    // elapsed game time (seconds) for cascade cooldown gating
+    this._cascadeCooldowns = new Map(); // "source->target" -> last game-time fired
 
     this.eventBus.on('filter:install', (data) => this.installFilter(data));
     this.eventBus.on('filter:installEmergency', (data) => this.installEmergencyFilter(data));
@@ -33,6 +35,11 @@ export class FiltrationSystem {
     this.eventBus.on('filter:upgrade', (data) => this.upgradeFilter(data));
     this.eventBus.on('filter:remove', (data) => this._removeFilterWithSalvage(data.id));
     this.eventBus.on('filter:bulkRepair', () => this._handleBulkRepair());
+    this.eventBus.on('minigame:skipped', (data) => this._handleMiniGameSkipped(data));
+    this.eventBus.on('minigame:failure', (data) => this._handleMiniGameFailure(data));
+    this.eventBus.on('filter:repaired', (filter) => {
+      if (filter?.id != null) this._brokenSet.delete(filter.id);
+    });
 
     // Domain-level bulk repair: repair all damaged filters in a given domain
     this.eventBus.on('domain:repairAll', (data) => {
@@ -55,9 +62,11 @@ export class FiltrationSystem {
       this._expireEmergencyFilters();
     });
 
-    // Re-sync broken set after save/load
+    // Re-sync broken set and cascade timers after save/load
     this.eventBus.on('state:loaded', () => {
       this._brokenSet.clear();
+      this._cascadeElapsed = 0;
+      this._cascadeCooldowns.clear();
       for (const filter of this.state.filters) {
         if (filter.condition <= 0) {
           this._brokenSet.add(filter.id);
@@ -158,10 +167,63 @@ export class FiltrationSystem {
   }
 
   /**
+   * Compute effective purchase cost for a filter tier including discounts,
+   * rival supply disruption, dynamic market, and active challenge modifiers.
+   */
+  getEffectiveFilterCost(domain, tierDef) {
+    if (!tierDef) return 0;
+    let cost = tierDef.cost;
+    const plumbingDiscount = this.state.storyFlags?.discount_plumbing;
+    if (plumbingDiscount && (domain === 'water' || domain === 'drainage')) {
+      cost = Math.floor(cost * (1 - plumbingDiscount / 100));
+    }
+    const tierNum = tierDef.tier ?? 1;
+    const equipDiscount = (tierNum >= 2 && tierNum <= 3 && this.state.storyFlags?.offSeasonEquipmentDiscount > 0)
+      ? this.state.storyFlags.offSeasonEquipmentDiscount : 0;
+    if (equipDiscount > 0) {
+      cost = Math.floor(cost * (1 - equipDiscount / 100));
+    }
+    const marketDiscount = this.state.storyFlags?.offSeasonMarketDiscount > 0
+      ? this.state.storyFlags.offSeasonMarketDiscount : 0;
+    if (marketDiscount > 0) {
+      cost = Math.floor(cost * (1 - marketDiscount / 100));
+    }
+    const supplyCostMult = this.state._supplyCostMultiplier ?? 1.0;
+    if (supplyCostMult > 1.0) cost = Math.ceil(cost * supplyCostMult);
+    const marketMult = MarketSystem.getMarketMultiplier(this.state.market, domain, tierNum, this.state.purchasedExpansions);
+    cost = Math.round(cost * marketMult);
+    const challengeCostMult = this.state.challengeConstraints?.filterCostMultiplier ?? 1.0;
+    if (challengeCostMult !== 1.0) cost = Math.round(cost * challengeCostMult);
+    return cost;
+  }
+
+  /**
+   * Effective emergency repair multiplier, reduced by 25% when Emergency Response Center is purchased.
+   */
+  _getEmergencyRepairMultiplier() {
+    const baseMult = this.state.config.economy?.emergencyRepairMultiplier ?? 2.5;
+    const purchased = this.state.purchasedExpansions ?? [];
+    if (purchased.some(p => p.key === 'emergencyResponseCenter')) {
+      return baseMult * 0.75;
+    }
+    return baseMult;
+  }
+
+  /**
    * Install a new filter at the given grid position.
    * data: { domain, componentType, tier, x, y }
    */
   installFilter({ domain, componentType, tier, x, y }) {
+    // Enforce minimalist challenge maxFilters constraint
+    const maxFilters = this.state.challengeConstraints?.maxFilters;
+    if (typeof maxFilters === 'number' && this.state.filters.length >= maxFilters) {
+      this.eventBus.emit('ui:message', {
+        text: `Challenge limit reached: maximum ${maxFilters} filters allowed!`,
+        type: 'warning',
+      });
+      return null;
+    }
+
     // Validate domain is a known filtration domain (data-driven from config)
     const validDomains = Object.keys(this.state.config.filtrationSystems ?? {});
     if (!validDomains.includes(domain)) {
@@ -180,25 +242,8 @@ export class FiltrationSystem {
       return null;
     }
 
-    // Apply Hank's plumbing discount for water/drainage components
-    let cost = tierDef.cost;
     const plumbingDiscount = this.state.storyFlags?.discount_plumbing;
-    if (plumbingDiscount && (domain === 'water' || domain === 'drainage')) {
-      cost = Math.floor(cost * (1 - plumbingDiscount / 100));
-    }
-    // Apply off-season equipment clearance discount for T2-T3 filters
-    const tierNum = tier ?? 1;
-    const equipDiscount = (tierNum >= 2 && tierNum <= 3 && this.state.storyFlags?.offSeasonEquipmentDiscount > 0)
-      ? this.state.storyFlags.offSeasonEquipmentDiscount : 0;
-    if (equipDiscount > 0) {
-      cost = Math.floor(cost * (1 - equipDiscount / 100));
-    }
-    // Apply rival supply disruption cost multiplier
-    const supplyCostMult = this.state._supplyCostMultiplier ?? 1.0;
-    if (supplyCostMult > 1.0) cost = Math.ceil(cost * supplyCostMult);
-    // Apply dynamic market multiplier
-    const marketMult = MarketSystem.getMarketMultiplier(this.state.market, domain, tier ?? 1, this.state.purchasedExpansions);
-    cost = Math.round(cost * marketMult);
+    const cost = this.getEffectiveFilterCost(domain, tierDef);
 
     if (!Number.isFinite(this.state.money) || this.state.money < cost) {
       this.eventBus.emit('ui:message', { text: 'Not enough money!', type: 'warning' });
@@ -236,11 +281,21 @@ export class FiltrationSystem {
 
   /**
    * Repair a filter to max condition. Cost is 30% of tier cost.
-   * Emergency repair (broken filter) costs 2.5x normal per GDD.
+   * Emergency repair (broken filter) costs 2.5x normal per GDD (reduced 25% by Emergency Response Center).
    */
   repairFilter(id) {
+    if (this.state.challengeConstraints?.repairsDisabled) {
+      this.eventBus.emit('ui:message', { text: 'Repairs are disabled during the active challenge!', type: 'warning' });
+      return;
+    }
+
     const filter = this.state.getFilter(id);
     if (!filter) return;
+    if (filter.condition <= 0 && this.state.challengeConstraints?.emergencyRepairsDisabled) {
+      this.eventBus.emit('ui:message', { text: 'Emergency repairs are disabled during the active challenge!', type: 'warning' });
+      return;
+    }
+
     const tierDef = this._getTierDef(filter.domain, filter.componentType, filter.tier);
     if (!tierDef) return;
 
@@ -249,20 +304,9 @@ export class FiltrationSystem {
       return;
     }
 
-    const baseRepairCost = Math.floor(tierDef.cost * 0.3);
-    const emergencyMultiplier = this.state.config.economy?.emergencyRepairMultiplier ?? 2.5;
-    const difficultyKey = this.state.difficulty ?? 'veteran';
-    const difficultyRepairMult = this.state.config.difficulty?.[difficultyKey]?.repairCostMultiplier ?? 1.0;
-    const rawCost = filter.condition <= 0
-      ? Math.floor(baseRepairCost * emergencyMultiplier)
-      : baseRepairCost;
-    // Staff repair multiplier: specialists and story bonuses reduce repair cost
-    const staffRepairMult = this.state.staffRepairMultipliers?.[filter.domain] ?? 1;
-    // Temporary repair discount from Equipment Donation positive event
-    const tempDiscount = this.state.storyFlags?._tempRepairDiscount ? 0.5 : 1.0;
-    const actualCost = Math.floor(rawCost * difficultyRepairMult * tempDiscount / staffRepairMult);
+    const actualCost = this._getRepairCost(filter);
 
-    if (this.state.money < actualCost) {
+    if (!Number.isFinite(this.state.money) || this.state.money < actualCost) {
       this.eventBus.emit('ui:message', { text: 'Not enough money to repair!', type: 'warning' });
       return;
     }
@@ -283,6 +327,11 @@ export class FiltrationSystem {
    * Preventive maintenance: repair a healthy filter (condition >= 80%) to 100% at 50% cost.
    */
   preventiveRepair(id) {
+    if (this.state.challengeConstraints?.repairsDisabled) {
+      this.eventBus.emit('ui:message', { text: 'Repairs are disabled during the active challenge!', type: 'warning' });
+      return;
+    }
+
     const filter = this.state.getFilter(id);
     if (!filter) return;
 
@@ -299,11 +348,9 @@ export class FiltrationSystem {
     const tierDef = this._getTierDef(filter.domain, filter.componentType, filter.tier);
     if (!tierDef) return;
 
-    // 50% of normal repair cost
-    const baseRepairCost = Math.floor(tierDef.cost * 0.3);
-    const cost = Math.floor(baseRepairCost * 0.5);
+    const cost = this.getPreventiveRepairCost(filter);
 
-    if (this.state.money < cost) {
+    if (!Number.isFinite(this.state.money) || this.state.money < cost) {
       this.eventBus.emit('ui:message', { text: `Not enough money for tune-up ($${cost})!`, type: 'warning' });
       return;
     }
@@ -311,7 +358,10 @@ export class FiltrationSystem {
     this.state.set('money', this.state.money - cost);
     filter.condition = filter.maxCondition;
     filter.efficiency = 1.0;
+    this._brokenSet.delete(filter.id);
+    this.state.repairsCompleted = (this.state.repairsCompleted ?? 0) + 1;
 
+    this.eventBus.emit('filter:repaired', filter);
     this.eventBus.emit('filter:preventiveRepaired', { filterId: filter.id, domain: filter.domain, cost });
     this.eventBus.emit('ui:message', {
       text: `Filter tuned up! ($${cost})`,
@@ -320,7 +370,7 @@ export class FiltrationSystem {
   }
 
   /**
-   * Get the preventive repair cost for a filter (50% of normal repair cost).
+   * Get the preventive repair cost for a filter (50% of normal repair cost, with repair multipliers).
    * Returns 0 if filter doesn't qualify (condition < 80% or at max).
    */
   getPreventiveRepairCost(filter) {
@@ -329,7 +379,12 @@ export class FiltrationSystem {
     if (conditionRatio < 0.8 || filter.condition >= filter.maxCondition) return 0;
     const tierDef = this._getTierDef(filter.domain, filter.componentType, filter.tier);
     if (!tierDef) return 0;
-    return Math.floor(Math.floor(tierDef.cost * 0.3) * 0.5);
+    const baseRepairCost = Math.floor(tierDef.cost * 0.3);
+    const difficultyKey = this.state.difficulty ?? 'veteran';
+    const difficultyRepairMult = this.state.config.difficulty?.[difficultyKey]?.repairCostMultiplier ?? 1.0;
+    const staffRepairMult = this.state.staffRepairMultipliers?.[filter.domain] ?? 1;
+    const tempDiscount = this.state.storyFlags?._tempRepairDiscount ? 0.5 : 1.0;
+    return Math.floor(baseRepairCost * 0.5 * difficultyRepairMult * tempDiscount / staffRepairMult);
   }
 
   /**
@@ -351,6 +406,19 @@ export class FiltrationSystem {
   }
 
   /**
+   * Compute upgrade cost for a filter to targetTier, applying all active cost multipliers.
+   */
+  getUpgradeCost(filter, targetTier) {
+    if (!filter) return 0;
+    const oldTierDef = this._getTierDef(filter.domain, filter.componentType, filter.tier);
+    const newTierDef = this._getTierDef(filter.domain, filter.componentType, targetTier);
+    if (!oldTierDef || !newTierDef) return 0;
+    const newEffectiveCost = this.getEffectiveFilterCost(filter.domain, newTierDef);
+    const tradeIn = Math.floor((filter.purchaseCost ?? oldTierDef.cost) * 0.5);
+    return Math.max(0, newEffectiveCost - tradeIn);
+  }
+
+  /**
    * Upgrade a filter to the next tier in-place.
    * data: { id, newTier } or { id } (auto-increments tier)
    */
@@ -366,11 +434,12 @@ export class FiltrationSystem {
       return;
     }
 
-    // Check reputation-gated tier unlocks
+    // Check reputation-gated tier unlocks (Prestige Blueprint Library unlocks T2 from day 1)
+    const blueprintUnlocked = targetTier === 2 && this.state.storyFlags?.prestigeBlueprintLibrary;
     const repTiers = this.state.config.reputation?.tiers ?? [];
     const tierUnlockMap = { 2: 'tier2Upgrades', 3: 'tier3Upgrades', 4: 'tier4Upgrades' };
     const unlockKey = tierUnlockMap[targetTier];
-    if (unlockKey) {
+    if (unlockKey && !blueprintUnlocked) {
       const isUnlocked = repTiers.some(
         t => this.state.reputation >= t.min && t.unlocks?.includes(unlockKey)
       );
@@ -380,8 +449,9 @@ export class FiltrationSystem {
       }
     }
 
-    // Upgrade cost: new cost minus 50% of old cost (trade-in value)
-    const upgradeCost = Math.max(0, newTierDef.cost - Math.floor(oldTierDef.cost * 0.5));
+    // Upgrade cost: effective new tier cost minus 50% trade-in of current filter purchase cost
+    const newEffectiveCost = this.getEffectiveFilterCost(filter.domain, newTierDef);
+    const upgradeCost = this.getUpgradeCost(filter, targetTier);
     if (!Number.isFinite(this.state.money) || this.state.money < upgradeCost) {
       this.eventBus.emit('ui:message', { text: 'Not enough money to upgrade!', type: 'warning' });
       return;
@@ -395,6 +465,7 @@ export class FiltrationSystem {
     filter.condition = newMaxCondition;
     filter.maxCondition = newMaxCondition;
     filter.efficiency = 1.0;
+    filter.purchaseCost = newEffectiveCost;
     this._brokenSet.delete(filter.id);
 
     this.eventBus.emit('filter:upgraded', { filter, oldType: oldName, newType: newTierDef.name });
@@ -413,7 +484,7 @@ export class FiltrationSystem {
     if (filter.condition >= filter.maxCondition) return 0;
 
     const baseRepairCost = Math.floor(tierDef.cost * 0.3);
-    const emergencyMultiplier = this.state.config.economy?.emergencyRepairMultiplier ?? 2.5;
+    const emergencyMultiplier = this._getEmergencyRepairMultiplier();
     const difficultyKey = this.state.difficulty ?? 'veteran';
     const difficultyRepairMult = this.state.config.difficulty?.[difficultyKey]?.repairCostMultiplier ?? 1.0;
     const rawCost = filter.condition <= 0
@@ -425,12 +496,67 @@ export class FiltrationSystem {
   }
 
   /**
+   * Handle mini-game skip: MiniGame verified & deducted the skip cost,
+   * so apply the promised standard repair to the filter.
+   */
+  _handleMiniGameSkipped(data) {
+    const filter = data?.filter?.id != null ? (this.state.getFilter(data.filter.id) ?? data.filter) : data?.filter;
+    if (!filter) return;
+    if (this.state.challengeConstraints?.repairsDisabled) return;
+    if (filter.condition <= 0 && this.state.challengeConstraints?.emergencyRepairsDisabled) return;
+
+    filter.condition = filter.maxCondition;
+    filter.efficiency = 1.0;
+    this._brokenSet.delete(filter.id);
+    this.state.repairsCompleted = (this.state.repairsCompleted ?? 0) + 1;
+    this.eventBus.emit('filter:repaired', filter);
+  }
+
+  /**
+   * Handle mini-game failure: apply standard repair at standard repair cost if affordable.
+   */
+  _handleMiniGameFailure(data) {
+    const filter = data?.filter?.id != null ? (this.state.getFilter(data.filter.id) ?? data.filter) : data?.filter;
+    if (!filter) return;
+    if (this.state.challengeConstraints?.repairsDisabled) {
+      this.eventBus.emit('ui:message', { text: 'Repairs are disabled during the active challenge!', type: 'warning' });
+      return;
+    }
+    if (filter.condition <= 0 && this.state.challengeConstraints?.emergencyRepairsDisabled) {
+      this.eventBus.emit('ui:message', { text: 'Emergency repairs are disabled during the active challenge!', type: 'warning' });
+      return;
+    }
+
+    const repairCost = this._getRepairCost(filter);
+    if (!Number.isFinite(this.state.money) || this.state.money < repairCost) {
+      this.eventBus.emit('ui:message', {
+        text: `Not enough money ($${repairCost.toLocaleString()}) for standard repair — filter remains damaged.`,
+        type: 'warning',
+      });
+      return;
+    }
+
+    this.state.set('money', this.state.money - repairCost);
+    filter.condition = filter.maxCondition;
+    filter.efficiency = 1.0;
+    this._brokenSet.delete(filter.id);
+    this.state.repairsCompleted = (this.state.repairsCompleted ?? 0) + 1;
+    this.eventBus.emit('filter:repaired', filter);
+  }
+
+  /**
    * Bulk repair all filters in a given zone.
    * Returns { count, totalCost } or null if nothing to repair / can't afford.
    */
   bulkRepairZone(zone) {
+    if (this.state.challengeConstraints?.repairsDisabled) {
+      this.eventBus.emit('ui:message', { text: 'Repairs are disabled during the active challenge!', type: 'warning' });
+      return null;
+    }
+
+    const emergencyDisabled = !!this.state.challengeConstraints?.emergencyRepairsDisabled;
     const filtersToRepair = this.state.filters.filter(
-      f => (f.zone ?? 'mechanical') === zone && f.condition < f.maxCondition
+      f => (f.zone ?? 'mechanical') === zone && f.condition < f.maxCondition && !(emergencyDisabled && f.condition <= 0)
     );
 
     if (filtersToRepair.length === 0) {
@@ -483,6 +609,15 @@ export class FiltrationSystem {
    * data: { x, y, domain } — domain is inherited from the vent slot.
    */
   installEmergencyFilter({ x, y, domain }) {
+    if (this.state.challengeConstraints?.emergencyRepairsDisabled) {
+      this.eventBus.emit('ui:message', { text: 'Emergency filters are disabled during the active challenge!', type: 'warning' });
+      return null;
+    }
+    const maxFilters = this.state.challengeConstraints?.maxFilters;
+    if (typeof maxFilters === 'number' && this.state.filters.length >= maxFilters) {
+      this.eventBus.emit('ui:message', { text: `Challenge limit reached: maximum ${maxFilters} filters allowed!`, type: 'warning' });
+      return null;
+    }
     if ((this.state.emergencyFilters ?? 0) <= 0) {
       this.eventBus.emit('ui:message', { text: 'No emergency filters in stock!', type: 'warning' });
       return null;
@@ -666,8 +801,8 @@ export class FiltrationSystem {
     // Championship game stress multiplier (1.5x during championship game day)
     const championshipMult = this.state.championshipStressMultiplier ?? 1.0;
     // Monthly challenge weather frequency multiplier
-    const challengeWeatherMult = (this.state.challengeConstraints?.type === 'weatherFrequency')
-      ? (this.state.challengeConstraints.value ?? 1) : 1.0;
+    const challengeWeatherMult = this.state.challengeConstraints?.weatherFrequencyMultiplier
+      ?? ((this.state.challengeConstraints?.type === 'weatherFrequency') ? (this.state.challengeConstraints.value ?? 1) : 1.0);
 
     // Filter event multipliers: contamination spike (2x for water/drainage) and efficiency boost (0.7x all)
     const contaminationActive = (this.state.contaminationDaysLeft ?? 0) > 0;
@@ -783,11 +918,12 @@ export class FiltrationSystem {
         filter._airQualityWarningShown = false;
       }
 
-      // Research: leakDetectionChance — when water filter degrades past 50%, chance to auto-detect
+      // Research: leakDetectionChance — when water filter crosses below 50%, evaluate once per crossing
       const leakDetectionChance = this.state.researchEffects?.leakDetectionChance ?? 0;
       if (filter.domain === 'water' && leakDetectionChance > 0
           && conditionRatio < 0.50 && conditionRatio > 0
-          && !filter._leakDetectionShown) {
+          && !filter._leakDetectionChecked) {
+        filter._leakDetectionChecked = true;
         if (Math.random() < leakDetectionChance) {
           filter._leakDetectionShown = true;
           this.eventBus.emit('ui:message', {
@@ -797,6 +933,7 @@ export class FiltrationSystem {
         }
       }
       if (conditionRatio >= 0.50) {
+        filter._leakDetectionChecked = false;
         filter._leakDetectionShown = false;
       }
 
@@ -862,8 +999,8 @@ export class FiltrationSystem {
     // Reputation drift is handled by ProgressionSystem to avoid double-counting.
     // FiltrationSystem only emits quality data for other systems to consume.
 
-    // Check cross-system interaction cascades
-    this._checkSystemInteractions(avgEfficiency);
+    // Check cross-system interaction cascades (cooldown-gated, not 60Hz spam)
+    this._checkSystemInteractions(avgEfficiency, dt);
 
     this.eventBus.emit('filtration:quality', {
       avgEfficiency,
@@ -877,10 +1014,18 @@ export class FiltrationSystem {
   /**
    * Check for cross-system cascading effects.
    * When one domain's average quality is low, connected domains take extra stress.
+   * Cooldown-gated per interaction pair so cascades never fire at 60Hz.
    */
-  _checkSystemInteractions(overallAvgEfficiency) {
+  _checkSystemInteractions(overallAvgEfficiency, dt = 0) {
+    if (Number.isFinite(dt) && dt > 0) {
+      this._cascadeElapsed += dt;
+    }
+    if (this.state.offSeason) return;
+
     const interactions = this.state.config.systemInteractions ?? [];
     if (interactions.length === 0 || overallAvgEfficiency > 0.5) return;
+
+    const cooldownSec = this.state.config.cascadeCooldownSec ?? 10;
 
     // Calculate per-domain average efficiency
     const domainEfficiency = {};
@@ -894,9 +1039,13 @@ export class FiltrationSystem {
       domainEfficiency[d] = domainCounts[d] > 0 ? domainEfficiency[d] / domainCounts[d] : 0;
     }
 
-    // Apply cascade penalties when source domain is below 30% efficiency
+    // Apply cascade penalties when source domain is below 30% efficiency (respecting per-pair cooldown)
     for (const interaction of interactions) {
       if ((domainEfficiency[interaction.source] ?? 1) < 0.3) {
+        const key = `${interaction.source}->${interaction.target}`;
+        const lastFired = this._cascadeCooldowns.get(key) ?? -Infinity;
+        if (this._cascadeElapsed - lastFired < cooldownSec) continue;
+        this._cascadeCooldowns.set(key, this._cascadeElapsed);
         this.eventBus.emit('system:cascade', {
           source: interaction.source,
           target: interaction.target,
@@ -913,8 +1062,14 @@ export class FiltrationSystem {
    * Returns { repairedCount, totalCost }.
    */
   repairAllInDomain(domain) {
+    if (this.state.challengeConstraints?.repairsDisabled) {
+      this.eventBus.emit('ui:message', { text: 'Repairs are disabled during the active challenge!', type: 'warning' });
+      return { repairedCount: 0, totalCost: 0 };
+    }
+
+    const emergencyDisabled = !!this.state.challengeConstraints?.emergencyRepairsDisabled;
     const damaged = this.state.filters.filter(
-      f => f.domain === domain && f.condition < f.maxCondition
+      f => f.domain === domain && f.condition < f.maxCondition && !(emergencyDisabled && f.condition <= 0)
     );
 
     if (damaged.length === 0) {

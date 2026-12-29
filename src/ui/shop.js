@@ -15,18 +15,21 @@ export class Shop {
     this._el = null;
     this._visible = false;
     this._activeTab = 'air';
+    this._onClick = (e) => this._handleClick(e);
 
-    this.eventBus.on('ui:toggleShop', (data) => {
-      if (data?.domain) this._activeTab = data.domain;
-      this.toggle();
-    });
-    this.eventBus.on('ui:closeShop', () => this.hide());
-    this.eventBus.on('ui:closeAllPanels', (result) => {
-      if (this._visible) {
-        this.hide();
-        if (result) result.closed = true;
-      }
-    });
+    this._unsubs = [
+      this.eventBus.on('ui:toggleShop', (data) => {
+        if (data?.domain) this._activeTab = data.domain;
+        this.toggle();
+      }),
+      this.eventBus.on('ui:closeShop', () => this.hide()),
+      this.eventBus.on('ui:closeAllPanels', (result) => {
+        if (this._visible) {
+          this.hide();
+          if (result) result.closed = true;
+        }
+      }),
+    ];
   }
 
   toggle() {
@@ -56,16 +59,28 @@ export class Shop {
       box-shadow: 0 0 20px rgba(26,42,74,0.3);
     `;
 
+    this._el.addEventListener('click', this._onClick);
     this._render();
     this.container.appendChild(this._el);
   }
 
   hide() {
     if (this._el) {
+      this._el.removeEventListener('click', this._onClick);
       this._el.remove();
       this._el = null;
     }
     this._visible = false;
+  }
+
+  destroy() {
+    this.hide();
+    if (Array.isArray(this._unsubs)) {
+      for (const unsub of this._unsubs) {
+        if (typeof unsub === 'function') unsub();
+      }
+      this._unsubs = [];
+    }
   }
 
   get visible() {
@@ -197,22 +212,7 @@ export class Shop {
         for (const tier of tiers) {
           const repTier = this._getReputationTier(tier.tier);
           const isUnlocked = this.state.reputation >= (repTier?.min ?? 0);
-          // Apply Hank's plumbing discount for water/drainage
-          const plumbingDiscount = this.state.storyFlags?.discount_plumbing;
-          const isPlumbing = this._activeTab === 'water' || this._activeTab === 'drainage';
-          // Apply off-season equipment clearance discount for T2-T3 filters
-          const equipDiscount = (tier.tier >= 2 && tier.tier <= 3 && this.state.storyFlags?.offSeasonEquipmentDiscount > 0)
-            ? this.state.storyFlags.offSeasonEquipmentDiscount : 0;
-          let displayCost = (plumbingDiscount && isPlumbing) ? Math.floor(tier.cost * (1 - plumbingDiscount / 100)) : tier.cost;
-          if (equipDiscount > 0) {
-            displayCost = Math.floor(displayCost * (1 - equipDiscount / 100));
-          }
-          // Apply rival supply disruption cost multiplier
-          const supplyCostMult = this.state._supplyCostMultiplier ?? 1.0;
-          if (supplyCostMult > 1.0) displayCost = Math.ceil(displayCost * supplyCostMult);
-          // Apply dynamic market multiplier
-          const marketMult = MarketSystem.getMarketMultiplier(this.state.market, this._activeTab, tier.tier, this.state.purchasedExpansions);
-          displayCost = Math.round(displayCost * marketMult);
+          const displayCost = this._getEffectiveFilterCost(this._activeTab, tier);
           const canAfford = this.state.money >= displayCost;
 
           // Market badge: SALE or SHORTAGE when event is active for this filter
@@ -309,73 +309,97 @@ export class Shop {
         ${contentHtml}
       </div>
     `;
+  }
 
-    // Event handlers
-    this._el.addEventListener('click', (e) => {
-      const closeBtn = e.target.closest('[data-action="close-shop"]');
-      if (closeBtn) {
-        this.eventBus.emit('ui:click');
-        this.hide();
-        return;
-      }
+  _handleClick(e) {
+    const closeBtn = e.target.closest('[data-action="close-shop"]');
+    if (closeBtn) {
+      this.eventBus.emit('ui:click');
+      this.hide();
+      return;
+    }
 
-      const tabBtn = e.target.closest('[data-tab]');
-      if (tabBtn) {
-        this.eventBus.emit('ui:click');
-        this._activeTab = tabBtn.dataset.tab;
-        this._render();
-        return;
-      }
+    const tabBtn = e.target.closest('[data-tab]');
+    if (tabBtn) {
+      this.eventBus.emit('ui:click');
+      this._activeTab = tabBtn.dataset.tab;
+      this._render();
+      return;
+    }
 
-      const buyBtn = e.target.closest('[data-action="buy-tier"]');
-      if (buyBtn) {
-        this.eventBus.emit('ui:click');
-        const domain = buyBtn.dataset.domain;
-        const component = buyBtn.dataset.component;
-        const tier = parseInt(buyBtn.dataset.tier, 10);
-        this._handleBuy(domain, component, tier);
-        return;
-      }
+    const buyBtn = e.target.closest('[data-action="buy-tier"]');
+    if (buyBtn) {
+      this.eventBus.emit('ui:click');
+      const domain = buyBtn.dataset.domain;
+      const component = buyBtn.dataset.component;
+      const tier = parseInt(buyBtn.dataset.tier, 10);
+      this._handleBuy(domain, component, tier);
+      return;
+    }
 
-      const upgradeBtn = e.target.closest('[data-action="upgrade-filter"]');
-      if (upgradeBtn) {
-        this.eventBus.emit('ui:click');
-        const filterId = parseInt(upgradeBtn.dataset.filterId, 10);
-        const nextTier = parseInt(upgradeBtn.dataset.nextTier, 10);
-        this.eventBus.emit('filter:upgrade', { id: filterId, newTier: nextTier });
-        this._render();
-        return;
-      }
+    const upgradeBtn = e.target.closest('[data-action="upgrade-filter"]');
+    if (upgradeBtn) {
+      this.eventBus.emit('ui:click');
+      const filterId = parseInt(upgradeBtn.dataset.filterId, 10);
+      const nextTier = parseInt(upgradeBtn.dataset.nextTier, 10);
+      this.eventBus.emit('filter:upgrade', { id: filterId, newTier: nextTier });
+      this._render();
+      return;
+    }
 
-      const buyEmergencyBtn = e.target.closest('[data-action="buy-emergency"]');
-      if (buyEmergencyBtn) {
-        this.eventBus.emit('ui:click');
-        this._handleBuyEmergency();
-        return;
-      }
+    const buyEmergencyBtn = e.target.closest('[data-action="buy-emergency"]');
+    if (buyEmergencyBtn) {
+      this.eventBus.emit('ui:click');
+      this._handleBuyEmergency();
+      return;
+    }
 
-      const sellBtn = e.target.closest('[data-action="sell-filter"]');
-      if (sellBtn) {
-        this.eventBus.emit('ui:click');
-        const idx = parseInt(sellBtn.dataset.idx, 10);
-        this._handleSellFilter(idx);
-        return;
-      }
+    const sellBtn = e.target.closest('[data-action="sell-filter"]');
+    if (sellBtn) {
+      this.eventBus.emit('ui:click');
+      const idx = parseInt(sellBtn.dataset.idx, 10);
+      this._handleSellFilter(idx);
+      return;
+    }
 
-      const sellAllBtn = e.target.closest('[data-action="sell-all"]');
-      if (sellAllBtn) {
-        this.eventBus.emit('ui:click');
-        this._handleSellAll();
-        return;
-      }
+    const sellAllBtn = e.target.closest('[data-action="sell-all"]');
+    if (sellAllBtn) {
+      this.eventBus.emit('ui:click');
+      this._handleSellAll();
+      return;
+    }
 
-      const passivesToggle = e.target.closest('[data-action="toggle-passives-guide"]');
-      if (passivesToggle) {
-        this.eventBus.emit('ui:click');
-        this._passivesGuideOpen = !this._passivesGuideOpen;
-        this._render();
-      }
-    });
+    const passivesToggle = e.target.closest('[data-action="toggle-passives-guide"]');
+    if (passivesToggle) {
+      this.eventBus.emit('ui:click');
+      this._passivesGuideOpen = !this._passivesGuideOpen;
+      this._render();
+    }
+  }
+
+  _getEffectiveFilterCost(domain, tier) {
+    let effectiveCost = tier.cost;
+    const plumbingDiscount = this.state.storyFlags?.discount_plumbing;
+    if (plumbingDiscount && (domain === 'water' || domain === 'drainage')) {
+      effectiveCost = Math.floor(effectiveCost * (1 - plumbingDiscount / 100));
+    }
+    const equipDiscount = (tier.tier >= 2 && tier.tier <= 3 && this.state.storyFlags?.offSeasonEquipmentDiscount > 0)
+      ? this.state.storyFlags.offSeasonEquipmentDiscount : 0;
+    if (equipDiscount > 0) {
+      effectiveCost = Math.floor(effectiveCost * (1 - equipDiscount / 100));
+    }
+    const marketDiscount = this.state.storyFlags?.offSeasonMarketDiscount > 0
+      ? this.state.storyFlags.offSeasonMarketDiscount : 0;
+    if (marketDiscount > 0) {
+      effectiveCost = Math.floor(effectiveCost * (1 - marketDiscount / 100));
+    }
+    const supplyCostMult = this.state._supplyCostMultiplier ?? 1.0;
+    if (supplyCostMult > 1.0) effectiveCost = Math.ceil(effectiveCost * supplyCostMult);
+    const marketMult = MarketSystem.getMarketMultiplier(this.state.market, domain, tier.tier, this.state.purchasedExpansions);
+    effectiveCost = Math.round(effectiveCost * marketMult);
+    const challengeCostMult = this.state.challengeConstraints?.filterCostMultiplier ?? 1.0;
+    if (challengeCostMult !== 1.0) effectiveCost = Math.round(effectiveCost * challengeCostMult);
+    return effectiveCost;
   }
 
   _handleBuy(domain, componentKey, tierNum) {
@@ -385,25 +409,7 @@ export class Shop {
     const tier = comp?.tiers?.find(t => t.tier === tierNum);
     if (!tier) return;
 
-    // Compute the effective cost matching FiltrationSystem.installFilter's logic
-    let effectiveCost = tier.cost;
-    // Hank's plumbing discount for water/drainage
-    const plumbingDiscount = this.state.storyFlags?.discount_plumbing;
-    if (plumbingDiscount && (domain === 'water' || domain === 'drainage')) {
-      effectiveCost = Math.floor(effectiveCost * (1 - plumbingDiscount / 100));
-    }
-    // Off-season equipment clearance discount for T2-T3
-    const equipDiscount = (tierNum >= 2 && tierNum <= 3 && this.state.storyFlags?.offSeasonEquipmentDiscount > 0)
-      ? this.state.storyFlags.offSeasonEquipmentDiscount : 0;
-    if (equipDiscount > 0) {
-      effectiveCost = Math.floor(effectiveCost * (1 - equipDiscount / 100));
-    }
-    // Rival supply disruption cost multiplier
-    const supplyCostMult = this.state._supplyCostMultiplier ?? 1.0;
-    if (supplyCostMult > 1.0) effectiveCost = Math.ceil(effectiveCost * supplyCostMult);
-    // Dynamic market multiplier
-    const marketMult = MarketSystem.getMarketMultiplier(this.state.market, domain, tierNum, this.state.purchasedExpansions);
-    effectiveCost = Math.round(effectiveCost * marketMult);
+    const effectiveCost = this._getEffectiveFilterCost(domain, tier);
     if (!Number.isFinite(this.state.money) || this.state.money < effectiveCost) {
       this.eventBus.emit('ui:message', { text: 'Not enough money!', type: 'warning' });
       return;
@@ -497,6 +503,9 @@ export class Shop {
    * Get the reputation tier that corresponds to a filter tier number.
    */
   _getReputationTier(tierNum) {
+    if (tierNum === 2 && this.state.storyFlags?.prestigeBlueprintLibrary) {
+      return { min: 0 };
+    }
     const tiers = this.state.config.reputation?.tiers ?? [];
     // T1 always unlocked, T2 = Single-A (41), T3 = Double-A (56), T4 = Triple-A (71)
     const repRequirements = [0, 0, 41, 56, 71];
@@ -526,8 +535,10 @@ export class Shop {
       const isUnlocked = this.state.reputation >= (repTier?.min ?? 0);
       if (!isUnlocked) continue;
 
-      // Upgrade cost: next tier cost - 50% trade-in of current tier (matches FiltrationSystem)
-      const upgradeCost = Math.max(0, nextTierDef.cost - Math.floor(currentTierDef.cost * 0.5));
+      // Upgrade cost: effective next tier cost - 50% trade-in of current tier (matches FiltrationSystem)
+      const nextEffectiveCost = this._getEffectiveFilterCost(filter.domain, nextTierDef);
+      const tradeIn = Math.floor((filter.purchaseCost ?? currentTierDef.cost) * 0.5);
+      const upgradeCost = Math.max(0, nextEffectiveCost - tradeIn);
 
       upgradeable.push({
         filter,
