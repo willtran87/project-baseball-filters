@@ -87,7 +87,10 @@ export function registerFilterInspectorPanel(panelManager, state, eventBus) {
     const description = tierDef?.description ?? oldDef?.description ?? `${compDef?.name ?? ''} - Tier ${filter.tier}`;
 
     const repairCostBase = tierDef ? Math.floor(tierDef.cost * 0.3) : oldDef ? Math.floor(oldDef.cost * 0.3) : 0;
-    const emergencyMult = state.config.economy?.emergencyRepairMultiplier ?? 2.5;
+    let emergencyMult = state.config.economy?.emergencyRepairMultiplier ?? 2.5;
+    if ((state.purchasedExpansions ?? []).some(p => p.key === 'emergencyResponseCenter')) {
+      emergencyMult *= 0.75;
+    }
     const isBroken = filter.condition <= 0;
     const rawCost = isBroken ? Math.floor(repairCostBase * emergencyMult) : repairCostBase;
     const difficultyKey = state.difficulty ?? 'veteran';
@@ -95,7 +98,9 @@ export function registerFilterInspectorPanel(panelManager, state, eventBus) {
     const staffRepairMult = state.staffRepairMultipliers?.[filter.domain] ?? 1;
     const tempDiscount = state.storyFlags?._tempRepairDiscount ? 0.5 : 1.0;
     const repairCost = Math.floor(rawCost * difficultyRepairMult * tempDiscount / staffRepairMult);
-    const canRepair = state.money >= repairCost && filter.condition < filter.maxCondition;
+    const repairsDisabled = !!state.challengeConstraints?.repairsDisabled;
+    const emergencyRepairsDisabled = !!state.challengeConstraints?.emergencyRepairsDisabled;
+    const canRepair = !repairsDisabled && !(isBroken && emergencyRepairsDisabled) && state.money >= repairCost && filter.condition < filter.maxCondition;
 
     // Build repair cost breakdown lines (shown inline below repair button)
     const repairBreakdownLines = [];
@@ -220,7 +225,7 @@ export function registerFilterInspectorPanel(panelManager, state, eventBus) {
     // Emergency Repair — only for critical filters (<15% condition)
     const isCritical = condPct < 15 && filter.condition > 0;
     if (isCritical) {
-      const emergencyRepairCost = repairCost * 2;
+      const emergencyRepairCost = Math.floor(repairCost * 2 * ((state.purchasedExpansions ?? []).some(p => p.key === 'emergencyResponseCenter') ? 0.75 : 1));
       // Requires assigned staff level 2+ or domain specialist
       const staffList = state.staffList ?? [];
       const qualifiedStaff = staffList.find(s => {
@@ -230,7 +235,7 @@ export function registerFilterInspectorPanel(panelManager, state, eventBus) {
         if (s.specialization) return true;
         return false;
       });
-      const canEmergencyRepair = qualifiedStaff && state.money >= emergencyRepairCost;
+      const canEmergencyRepair = !repairsDisabled && !emergencyRepairsDisabled && qualifiedStaff && state.money >= emergencyRepairCost;
       let emergencyTooltip = `Instant full repair (2x cost: $${emergencyRepairCost})`;
       if (!qualifiedStaff) {
         emergencyTooltip = 'Requires assigned staff Lv.2+ or domain specialist';
@@ -303,8 +308,8 @@ export function registerFilterInspectorPanel(panelManager, state, eventBus) {
 
     // Preventive Maintenance — only when filter condition >= 80% and not at max
     if (condPct >= 80 && filter.condition < filter.maxCondition) {
-      const prevCost = Math.floor(repairCostBase * 0.5);
-      const canPreventive = state.money >= prevCost;
+      const prevCost = Math.floor(repairCostBase * 0.5 * difficultyRepairMult * tempDiscount / staffRepairMult);
+      const canPreventive = !repairsDisabled && state.money >= prevCost;
       const prevBtn = document.createElement('button');
       prevBtn.textContent = `Tune-Up: $${prevCost}`;
       prevBtn.title = 'Preventive maintenance — restore to 100% at half repair cost';

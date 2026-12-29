@@ -330,8 +330,9 @@ export class EventSystem {
       if (this._randomTimer >= this._randomCheckInterval) {
         this._randomTimer = 0;
         if (!this.state.activeEvent) {
-          // 40% chance to check positive events instead of negative
-          if (Math.random() < 0.4) {
+          // 40% base chance to check positive events (+5% with Prestige Lucky Streak)
+          const positiveBranchChance = this.state.storyFlags?.prestigeLuckyStreak ? 0.45 : 0.40;
+          if (Math.random() < positiveBranchChance) {
             this._checkPositiveEvent();
           } else {
             this._checkRandomEvent();
@@ -471,10 +472,12 @@ export class EventSystem {
   _checkWeatherEvent() {
     const season = this._getCurrentSeason();
     const weatherEvents = this._getWeatherEvents();
+    const weatherFreqMult = this.state.challengeConstraints?.weatherFrequencyMultiplier
+      ?? ((this.state.challengeConstraints?.type === 'weatherFrequency') ? (this.state.challengeConstraints.value ?? 1) : 1.0);
 
     for (const weather of weatherEvents) {
       if (!weather.seasons.includes(season)) continue;
-      if (Math.random() < weather.probability * 0.3) { // scale down for per-check probability
+      if (Math.random() < weather.probability * 0.3 * weatherFreqMult) { // scale down for per-check probability
         this._startEvent({
           ...weather,
           category: 'weather',
@@ -531,12 +534,13 @@ export class EventSystem {
 
   _checkPositiveEvent() {
     const positiveEvents = this._getPositiveEvents();
+    const luckyBonus = this.state.storyFlags?.prestigeLuckyStreak ? 0.05 : 0;
     for (const evt of positiveEvents) {
       // Positive events require good quality or high reputation
       if (evt.triggerCondition === 'goodQuality' && this._lastQuality < 0.65) continue;
       if (evt.triggerCondition === 'highReputation' && this.state.reputation < 50) continue;
 
-      if (Math.random() < evt.probability * 0.2) {
+      if (Math.random() < evt.probability * 0.2 + luckyBonus) {
         this._startEvent({
           ...evt,
           category: 'positive',
@@ -1082,21 +1086,49 @@ export class EventSystem {
   }
 
   /**
+   * Compute the half-price manufacturer repair cost for a recalled filter.
+   */
+  _getDiscountRepairCost(chainState) {
+    const filterId = chainState?.flags?._recalledFilterId;
+    const filter = filterId != null ? this.state.getFilter(filterId) : null;
+    if (!filter) return 150;
+    const tierDef = this.state.config?.filtrationSystems?.[filter.domain]
+      ?.components?.[filter.componentType]
+      ?.tiers?.find(t => t.tier === filter.tier);
+    const fullRepairCost = tierDef ? Math.floor(tierDef.cost * 0.3) : 300;
+    return Math.max(1, Math.floor(fullRepairCost * 0.5));
+  }
+
+  /**
    * Present a binary choice to the player for a chain event day.
    * Uses the existing showConfirmDialog pattern via the event bus.
    */
   _presentChainChoice(chainDef, choice, chainState) {
+    const effectiveCost = choice.yesEffect.cost
+      ?? (choice.yesEffect.discountRepair ? this._getDiscountRepairCost(chainState) : 0);
+    const choiceText = (choice.yesEffect.discountRepair && !choice.yesEffect.cost)
+      ? `${choice.text} ($${effectiveCost.toLocaleString()})`
+      : choice.text;
+
     // Emit an event that the UI layer can respond to with a confirm dialog
     this.eventBus.emit('eventChain:choice', {
       chainId: chainDef.id,
       chainName: chainDef.name,
-      text: choice.text,
+      text: choiceText,
+      cost: effectiveCost,
       onYes: () => {
-        // Apply yes effect
-        if (choice.yesEffect.cost) {
-          this.state.set('money', this.state.money - choice.yesEffect.cost);
+        // Verify affordability BEFORE deducting money or applying yesEffect
+        if (effectiveCost > 0) {
+          if (!Number.isFinite(this.state.money) || this.state.money < effectiveCost) {
+            this.eventBus.emit('ui:message', {
+              text: `Not enough funds! Need $${effectiveCost.toLocaleString()}.`,
+              type: 'warning',
+            });
+            return;
+          }
+          this.state.set('money', this.state.money - effectiveCost);
           this.eventBus.emit('ui:message', {
-            text: `-$${choice.yesEffect.cost.toLocaleString()} emergency cost`,
+            text: `-$${effectiveCost.toLocaleString()} ${choice.yesEffect.discountRepair ? 'discounted repair' : 'emergency'} cost`,
             type: 'danger',
           });
         }

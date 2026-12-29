@@ -14,6 +14,7 @@ export class PrestigeMenu {
     this.prestige = prestige;
     this._el = null;
     this._visible = false;
+    this._onClick = (e) => this._handleClick(e);
 
     this.eventBus.on('ui:togglePrestige', () => this.toggle());
     this.eventBus.on('ui:closePrestige', () => this.hide());
@@ -46,12 +47,14 @@ export class PrestigeMenu {
       overflow: hidden;
       box-shadow: 0 0 20px rgba(26,42,74,0.2);
     `;
+    this._el.addEventListener('click', this._onClick);
     this._render();
     this.container.appendChild(this._el);
   }
 
   hide() {
     if (this._el) {
+      this._el.removeEventListener('click', this._onClick);
       this._el.remove();
       this._el = null;
     }
@@ -208,31 +211,30 @@ export class PrestigeMenu {
         </div>
       </div>
     `;
+  }
 
-    // Wire up event handlers
-    this._el.addEventListener('click', (e) => {
-      const closeBtn = e.target.closest('[data-action="close"]');
-      if (closeBtn) {
-        this.eventBus.emit('ui:click');
-        this.hide();
-        return;
-      }
+  _handleClick(e) {
+    const closeBtn = e.target.closest('[data-action="close"]');
+    if (closeBtn) {
+      this.eventBus.emit('ui:click');
+      this.hide();
+      return;
+    }
 
-      const unlockBtn = e.target.closest('[data-unlock-id]');
-      if (unlockBtn && !unlockBtn.disabled) {
-        this.eventBus.emit('ui:click');
-        const perkId = unlockBtn.dataset.unlockId;
-        const cost = parseInt(unlockBtn.dataset.cost, 10);
-        const success = this.prestige.purchaseUnlock(perkId, cost);
-        if (success) {
-          this.eventBus.emit('prestige:unlock', { perkId });
-          this.eventBus.emit('ui:message', {
-            text: `Unlocked: ${perkId}!`,
-            type: 'success',
-          });
-          this._render();
-        }
+    const unlockBtn = e.target.closest('[data-unlock-id]');
+    if (unlockBtn && !unlockBtn.disabled) {
+      this.eventBus.emit('ui:click');
+      const perkId = unlockBtn.dataset.unlockId;
+      const cost = parseInt(unlockBtn.dataset.cost, 10);
+      const success = this.prestige.purchaseUnlock(perkId, cost);
+      if (success) {
+        this.eventBus.emit('prestige:unlock', { perkId });
+        this.eventBus.emit('ui:message', {
+          text: `Unlocked: ${perkId}!`,
+          type: 'success',
+        });
+        this._render();
       }
-    });
+    }
   }
 }

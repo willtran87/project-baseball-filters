@@ -196,6 +196,54 @@ export class StaffSystem {
     this.eventBus.on('staff:train', (data) => this.trainStaff(data.staffId));
     this.eventBus.on('staff:praise', (data) => this.praiseStaff(data.staffId));
     this.eventBus.on('staff:initiateTeamBuilding', () => this.initiateTeamBuilding());
+    // Off-season scouting events: add scouted specialist candidates to the hire pool
+    this.eventBus.on('staff:scoutedCandidate', (candidate) => this.addScoutedCandidate(candidate));
+    this.eventBus.on('staff:scoutResult', (data) => {
+      if (data?.candidate) this.addScoutedCandidate(data.candidate);
+    });
+  }
+
+  /**
+   * Return the effective level of a staff member, respecting active challenge staffLevelCap.
+   */
+  getEffectiveLevel(member) {
+    if (!member) return 1;
+    const rawLevel = member.level ?? 1;
+    const cap = this.state.challengeConstraints?.staffLevelCap;
+    if (typeof cap === 'number' && cap > 0) {
+      return Math.min(rawLevel, cap);
+    }
+    return rawLevel;
+  }
+
+  /**
+   * Add a scouted specialist candidate from off-season scouting into the hire pool.
+   */
+  addScoutedCandidate(rawCandidate) {
+    if (!rawCandidate || typeof rawCandidate !== 'object') return null;
+    const traitData = STAFF_TRAITS[Math.floor(Math.random() * STAFF_TRAITS.length)];
+    const candidate = {
+      id: this.nextStaffId++,
+      name: rawCandidate.name ?? 'Scouted Specialist',
+      speed: rawCandidate.speed ?? 11,
+      skill: rawCandidate.skill ?? 11,
+      morale: rawCandidate.morale ?? 85,
+      xp: rawCandidate.xp ?? 150,
+      level: rawCandidate.level ?? 3,
+      specialization: rawCandidate.specialization ?? 'general',
+      assignedDomain: null,
+      hireCost: rawCandidate.hireCost ?? 400,
+      wagePerDay: rawCandidate.wagePerDay ?? 140,
+      trait: rawCandidate.trait ?? traitData.trait,
+      traitDesc: rawCandidate.traitDesc ?? traitData.desc,
+      backstory: rawCandidate.backstory ?? 'Recruited by your off-season scouting network.',
+      scoutedCandidate: true,
+      availableForDays: rawCandidate.availableForDays ?? 10,
+      addedOnDay: rawCandidate.addedOnDay ?? (this.state.gameDay ?? 1),
+    };
+    this.candidates.unshift(candidate);
+    this.eventBus.emit('staff:candidatesRefreshed', { candidates: this.candidates, cost: 0 });
+    return candidate;
   }
 
   /**
@@ -283,7 +331,14 @@ export class StaffSystem {
     }
 
     this._refreshCount++;
-    this.candidates = [];
+    const currentDay = this.state.gameDay ?? 1;
+    // Preserve unexpired scouted candidates across candidate refreshes
+    const retainedScouted = this.candidates.filter(c => {
+      if (!c.scoutedCandidate) return false;
+      if (c.availableForDays == null || c.addedOnDay == null) return true;
+      return (currentDay - c.addedOnDay) < c.availableForDays;
+    });
+    this.candidates = [...retainedScouted];
     // Diego vipIntros bonus: 1 extra candidate in the hire pool
     const candidateCount = this.state.storyFlags?.vipIntros ? 4 : 3;
     for (let i = 0; i < candidateCount; i++) {
@@ -296,6 +351,16 @@ export class StaffSystem {
    * Hire a candidate by their id from the candidates pool.
    */
   hireCandidateById(candidateId) {
+    // Enforce skeleton_crew challenge maxStaff constraint
+    const maxStaff = this.state.challengeConstraints?.maxStaff;
+    if (typeof maxStaff === 'number' && this.staff.length >= maxStaff) {
+      this.eventBus.emit('ui:message', {
+        text: `Challenge limit reached: maximum ${maxStaff} staff allowed!`,
+        type: 'warning',
+      });
+      return null;
+    }
+
     const idx = this.candidates.findIndex(c => c.id === candidateId);
     if (idx === -1) return null;
 
@@ -348,7 +413,7 @@ export class StaffSystem {
   specialize(staffId, specializationKey) {
     const member = this.getStaff(staffId);
     if (!member) return false;
-    if (member.level < 3) {
+    if (this.getEffectiveLevel(member) < 3) {
       this.eventBus.emit('ui:message', { text: 'Staff must be level 3+ to specialize!', type: 'warning' });
       return false;
     }
@@ -565,6 +630,7 @@ export class StaffSystem {
         if (member.assignedDomain !== domain) continue;
         if (this.isTraining(member)) continue;
         if (!member.specialization) continue;
+        if (this.getEffectiveLevel(member) < 3) continue;
         if (member.morale <= 60) continue;
         const spec = SPECIALIZATIONS[member.specialization];
         if (spec && spec.domains.includes(domain)) {
@@ -600,6 +666,9 @@ export class StaffSystem {
    * Check and process level-up for a staff member.
    */
   _checkLevelUp(member) {
+    const levelCap = this.state.challengeConstraints?.staffLevelCap;
+    if (typeof levelCap === 'number' && levelCap > 0 && member.level >= levelCap) return;
+
     const thresholdIndex = member.level - 1; // level 1 -> index 0 (threshold 100)
     if (thresholdIndex >= XP_THRESHOLDS.length) return; // max level reached
 
@@ -877,8 +946,10 @@ export class StaffSystem {
       if (member.assignedDomain !== domain) continue;
       if (this.isTraining(member)) continue;
 
-      // Specialization bonus: 50% faster
-      if (member.specialization) {
+      const effLevel = this.getEffectiveLevel(member);
+
+      // Specialization bonus: 50% faster (disabled when challenge caps level below 3)
+      if (member.specialization && effLevel >= 3) {
         const spec = SPECIALIZATIONS[member.specialization];
         if (spec && spec.domains.includes(domain)) {
           multiplier *= 1.5;
@@ -899,7 +970,7 @@ export class StaffSystem {
 
       // Rusty's Retirement Clock expansion: level 3+ staff get +20% effectiveness
       const hasRetirementClock = (this.state.purchasedExpansions ?? []).some(p => p.key === 'rustysRetirementClock');
-      if (hasRetirementClock && member.level >= 3) {
+      if (hasRetirementClock && effLevel >= 3) {
         multiplier *= 1.2;
       }
 
@@ -928,9 +999,10 @@ export class StaffSystem {
     else if (member.morale < 30) moraleMult = 0.9;
 
     // Specialization modifier: general = 1.0x, specialist (named spec) = 1.15x, expert (level 5+) = 1.25x
+    const effLevel = this.getEffectiveLevel(member);
     let specMult = 1.0;
-    if (member.specialization) {
-      if (member.level >= 5) {
+    if (member.specialization && effLevel >= 3) {
+      if (effLevel >= 5) {
         specMult = 1.25; // expert
       } else {
         specMult = 1.15; // specialist

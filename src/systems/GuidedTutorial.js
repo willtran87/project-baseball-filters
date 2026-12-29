@@ -62,14 +62,17 @@ export class GuidedTutorial {
     this._container = container;
     this._state = state;
     this._eventBus = eventBus;
-    this._currentStep = state.tutorialStep ?? 0;
+    this._currentStep = state?.tutorialStep ?? 0;
     this._bannerEl = null;
     this._highlightedEl = null;
+    this._stepUnsubs = [];
+    this._timers = new Set();
+    this._flashing = false;
 
     // Re-sync on save/load
-    this._eventBus.on('state:loaded', () => this._onStateLoaded());
+    this._stateLoadedUnsub = this._eventBus?.on?.('state:loaded', () => this._onStateLoaded()) ?? null;
 
-    if (!state.isFirstGame) return;
+    if (!state?.isFirstGame) return;
     if (this._currentStep >= STEPS.length) return;
 
     this._init();
@@ -82,28 +85,70 @@ export class GuidedTutorial {
     this._bindEvents();
   }
 
+  _setTimeout(fn, ms) {
+    const id = setTimeout(() => {
+      this._timers.delete(id);
+      fn();
+    }, ms);
+    this._timers.add(id);
+    return id;
+  }
+
+  _clearTimers() {
+    for (const id of this._timers) {
+      clearTimeout(id);
+    }
+    this._timers.clear();
+    this._flashing = false;
+  }
+
+  _unbindEvents() {
+    for (const unsub of this._stepUnsubs) {
+      if (typeof unsub === 'function') unsub();
+    }
+    this._stepUnsubs = [];
+  }
+
+  destroy() {
+    this._clearTimers();
+    this._unbindEvents();
+    if (typeof this._stateLoadedUnsub === 'function') {
+      this._stateLoadedUnsub();
+      this._stateLoadedUnsub = null;
+    }
+    this._clearHighlight();
+    if (this._bannerEl) {
+      this._bannerEl.remove?.();
+      this._bannerEl = null;
+    }
+  }
+
   _onStateLoaded() {
-    this._currentStep = this._state.tutorialStep ?? 0;
+    this._clearTimers();
+    this._currentStep = this._state?.tutorialStep ?? 0;
     this._clearHighlight();
 
-    // Tutorial already completed in loaded save — remove banner if present
-    if (!this._state.isFirstGame || this._currentStep >= STEPS.length) {
+    // Tutorial already completed in loaded save — remove banner and listeners
+    if (!this._state?.isFirstGame || this._currentStep >= STEPS.length) {
+      this._unbindEvents();
       if (this._bannerEl) {
-        this._bannerEl.remove();
+        this._bannerEl.remove?.();
         this._bannerEl = null;
       }
       return;
     }
 
-    // Tutorial should be active in loaded save but banner doesn't exist yet
+    // Tutorial should be active in loaded save
     if (!this._bannerEl) {
       this._init();
     } else {
+      this._bindEvents();
       this._showCurrentStep();
     }
   }
 
   _injectStyles() {
+    if (typeof document === 'undefined' || !document.head) return;
     if (document.getElementById('guided-tutorial-style')) return;
     const style = document.createElement('style');
     style.id = 'guided-tutorial-style';
@@ -128,6 +173,11 @@ export class GuidedTutorial {
   }
 
   _createBanner() {
+    if (typeof document === 'undefined' || !this._container) return;
+    if (this._bannerEl) {
+      this._bannerEl.remove?.();
+      this._bannerEl = null;
+    }
     this._bannerEl = document.createElement('div');
     this._bannerEl.id = 'guided-tutorial-banner';
     this._bannerEl.style.cssText = `
@@ -138,18 +188,18 @@ export class GuidedTutorial {
       transition: opacity 0.3s ease;
     `;
     this._bannerEl.addEventListener('click', (e) => {
-      if (e.target.closest('[data-tutorial-next]')) {
+      if (e?.target?.closest?.('[data-tutorial-next]')) {
         this._advanceStep();
         return;
       }
-      if (e.target.closest('[data-tutorial-skip]')) {
+      if (e?.target?.closest?.('[data-tutorial-skip]')) {
         this._completeTutorial();
         return;
       }
       // Click anywhere else on the banner to dismiss/advance
       this._advanceStep();
     });
-    this._container.appendChild(this._bannerEl);
+    this._container.appendChild?.(this._bannerEl);
   }
 
   _showCurrentStep() {
@@ -159,32 +209,38 @@ export class GuidedTutorial {
     }
 
     const step = STEPS[this._currentStep];
-    this._bannerEl.style.opacity = '1';
-    this._bannerEl.style.borderColor = '#1a2a4a';
-    const isLast = this._currentStep >= STEPS.length - 1;
-    this._bannerEl.innerHTML = `
-      <div style="color:#ffec27;font-size:11px;margin-bottom:3px;letter-spacing:1px">${step.title}</div>
-      <div style="color:#c0c0d0;font-size:9px;line-height:1.4">${step.text} <span style="color:#555;font-size:8px">(click to dismiss)</span></div>
-      <div style="display:flex;justify-content:center;align-items:center;gap:12px;margin-top:5px">
-        <span data-tutorial-skip style="
-          cursor:pointer;font-size:8px;color:#666;padding:2px 6px;
-        ">Skip tutorial</span>
-        <span style="color:#444">|</span>
-        <span style="color:#666;font-size:8px">Step ${this._currentStep + 1}/${STEPS.length}</span>
-        <span data-tutorial-next style="
-          cursor:pointer;font-size:9px;color:#ffec27;padding:2px 8px;
-          border:1px solid #ffec2744;border-radius:2px;
-          background:rgba(255,236,39,0.08);
-        ">${isLast ? 'Finish' : 'Next \u25b6'}</span>
-      </div>
-    `;
+    if (!step) return;
+
+    if (this._bannerEl) {
+      if (this._bannerEl.style) {
+        this._bannerEl.style.opacity = '1';
+        this._bannerEl.style.borderColor = '#1a2a4a';
+      }
+      const isLast = this._currentStep >= STEPS.length - 1;
+      this._bannerEl.innerHTML = `
+        <div style="color:#ffec27;font-size:11px;margin-bottom:3px;letter-spacing:1px">${step.title}</div>
+        <div style="color:#c0c0d0;font-size:9px;line-height:1.4">${step.text} <span style="color:#555;font-size:8px">(click to dismiss)</span></div>
+        <div style="display:flex;justify-content:center;align-items:center;gap:12px;margin-top:5px">
+          <span data-tutorial-skip style="
+            cursor:pointer;font-size:8px;color:#666;padding:2px 6px;
+          ">Skip tutorial</span>
+          <span style="color:#444">|</span>
+          <span style="color:#666;font-size:8px">Step ${this._currentStep + 1}/${STEPS.length}</span>
+          <span data-tutorial-next style="
+            cursor:pointer;font-size:9px;color:#ffec27;padding:2px 8px;
+            border:1px solid #ffec2744;border-radius:2px;
+            background:rgba(255,236,39,0.08);
+          ">${isLast ? 'Finish' : 'Next \u25b6'}</span>
+        </div>
+      `;
+    }
 
     this._applyHighlight(step.highlightButton);
   }
 
   _applyHighlight(buttonKey) {
     this._clearHighlight();
-    if (!buttonKey) return;
+    if (!buttonKey || !this._container?.querySelector) return;
 
     // Find the button element in the HUD
     let el = null;
@@ -197,80 +253,105 @@ export class GuidedTutorial {
       }
     }
 
-    if (el) {
+    if (el?.classList) {
       el.classList.add('tutorial-highlight');
       this._highlightedEl = el;
     }
   }
 
   _clearHighlight() {
-    if (this._highlightedEl) {
+    if (this._highlightedEl?.classList) {
       this._highlightedEl.classList.remove('tutorial-highlight');
-      this._highlightedEl = null;
     }
+    this._highlightedEl = null;
   }
 
   _bindEvents() {
-    // Collect unique completion events
+    // Deduplicate: unsubscribe any prior step listeners before binding
+    this._unbindEvents();
+    if (!this._eventBus?.on) return;
+
     const events = new Set(STEPS.map(s => s.completionEvent));
     for (const evt of events) {
-      this._eventBus.on(evt, () => this._checkCompletion(evt));
+      const unsub = this._eventBus.on(evt, () => this._checkCompletion(evt));
+      if (typeof unsub === 'function') {
+        this._stepUnsubs.push(unsub);
+      }
     }
   }
 
   _advanceStep() {
+    if (this._flashing) return;
     this._showCompletionFlash(() => {
       this._currentStep++;
-      this._state.tutorialStep = this._currentStep;
+      if (this._state) this._state.tutorialStep = this._currentStep;
       this._showCurrentStep();
     });
   }
 
   _checkCompletion(eventName) {
-    if (!this._state.isFirstGame) return;
+    if (!this._state?.isFirstGame) return;
+    if (this._flashing) return;
     if (this._currentStep >= STEPS.length) return;
 
     const step = STEPS[this._currentStep];
-    if (step.completionEvent !== eventName) return;
+    if (!step || step.completionEvent !== eventName) return;
 
     // Show brief completion flash
     this._showCompletionFlash(() => {
       this._currentStep++;
-      this._state.tutorialStep = this._currentStep;
+      if (this._state) this._state.tutorialStep = this._currentStep;
       this._showCurrentStep();
     });
   }
 
   _showCompletionFlash(onDone) {
     this._clearHighlight();
-    this._bannerEl.style.borderColor = '#00e436';
-    this._bannerEl.innerHTML = `
+    if (!this._bannerEl) {
+      onDone();
+      return;
+    }
+
+    this._flashing = true;
+    const banner = this._bannerEl;
+    if (banner.style) banner.style.borderColor = '#00e436';
+    banner.innerHTML = `
       <div style="color:#00e436;font-size:11px;letter-spacing:1px">Got it!</div>
     `;
 
-    setTimeout(() => {
-      this._bannerEl.style.borderColor = '#1a2a4a';
+    this._setTimeout(() => {
+      this._flashing = false;
+      if (this._bannerEl !== banner) return;
+      if (banner.style) banner.style.borderColor = '#1a2a4a';
       onDone();
     }, 800);
   }
 
   _completeTutorial() {
+    this._clearTimers();
+    this._unbindEvents();
     this._clearHighlight();
-    this._state.isFirstGame = false;
-    this._state.tutorialStep = STEPS.length;
+    if (this._state) {
+      this._state.isFirstGame = false;
+      this._state.tutorialStep = STEPS.length;
+    }
 
     if (this._bannerEl) {
-      this._bannerEl.style.borderColor = '#00e436';
-      this._bannerEl.style.pointerEvents = 'none';
-      this._bannerEl.innerHTML = `
+      const banner = this._bannerEl;
+      if (banner.style) {
+        banner.style.borderColor = '#00e436';
+        banner.style.pointerEvents = 'none';
+      }
+      banner.innerHTML = `
         <div style="color:#00e436;font-size:11px;letter-spacing:1px">Tutorial complete! You're ready to manage the stadium.</div>
       `;
 
-      setTimeout(() => {
-        this._bannerEl.style.opacity = '0';
-        setTimeout(() => {
-          if (this._bannerEl) {
-            this._bannerEl.remove();
+      this._setTimeout(() => {
+        if (this._bannerEl !== banner) return;
+        if (banner.style) banner.style.opacity = '0';
+        this._setTimeout(() => {
+          if (this._bannerEl === banner) {
+            banner.remove?.();
             this._bannerEl = null;
           }
         }, 400);

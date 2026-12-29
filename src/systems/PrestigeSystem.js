@@ -28,7 +28,7 @@ const DEFAULT_PRESTIGE = {
 };
 
 const UNLOCK_DEFINITIONS = [
-  { id: 'headStart',        name: 'Head Start',        description: 'Start each game with $7,500 instead of $5,000.', cost: 100 },
+  { id: 'headStart',        name: 'Head Start',        description: 'Start each game with +$2,500 extra starting funds ($7,500 base).', cost: 100 },
   { id: 'veteranStaff',     name: 'Veteran Staff',     description: 'Begin with 1 free Level 2 staff member.',        cost: 150 },
   { id: 'blueprintLibrary', name: 'Blueprint Library',  description: 'T2 filters available from day 1.',              cost: 200 },
   { id: 'hanksLegacy',      name: "Hank's Legacy",     description: "Start with 2 of Hank's notes already found.",    cost: 120 },
@@ -37,7 +37,7 @@ const UNLOCK_DEFINITIONS = [
   // Enhanced prestige rewards (tiered by prestige point cost)
   { id: 'goldenFilters',    name: 'Golden Filters',    description: 'Cosmetic gold tint on tier 4 filters. A mark of excellence.',           cost: 1, tier: 'bronze' },
   { id: 'masterPlanner',    name: 'Master Planner',    description: 'Start new games with weather forecast already unlocked.',               cost: 2, tier: 'silver' },
-  { id: 'veteranManager',   name: 'Veteran Manager',   description: 'Start each game with $7,500 instead of the default.',                  cost: 3, tier: 'gold' },
+  { id: 'veteranManager',   name: 'Veteran Manager',   description: 'Start each game with +$2,500 extra starting funds (stacks with Head Start).', cost: 3, tier: 'gold' },
   { id: 'legend',           name: 'Legend',             description: 'Start with a free tier 2 filter pre-installed.',                        cost: 5, tier: 'platinum' },
 ];
 
@@ -192,7 +192,8 @@ export class PrestigeSystem {
     const unlocks = this._data.unlocks;
 
     if (unlocks.headStart) {
-      state.money = 7500;
+      // +$2,500 bonus starting funds ($5,000 -> $7,500, stacks with veteranManager)
+      state.money = (state.money ?? 5000) + 2500;
     }
 
     if (unlocks.reputationBoost) {
@@ -263,20 +264,51 @@ export class PrestigeSystem {
     }
 
     if (unlocks.veteranManager) {
-      // Start with $7,500
+      // +$2,500 bonus starting funds ($5,000 -> $7,500; $10,000 if stacked with headStart)
       state.prestige.veteranManager = true;
-      state.money = 7500;
+      state.money = (state.money ?? 5000) + 2500;
     }
 
     if (unlocks.legend) {
-      // Start with a free tier 2 filter
+      // Pre-install a free tier 2 air filter on an unoccupied mechanical air vent slot
       state.prestige.legendFilter = true;
       state.storyFlags = state.storyFlags ?? {};
       state.storyFlags.prestigeLegendFilter = true;
-      // Add a free T2 air filter to the player's inventory for immediate placement
-      if (!state.pendingPrestigeFilter) {
-        state.pendingPrestigeFilter = { domain: 'air', tier: 2 };
+      if (!Array.isArray(state.filters)) state.filters = [];
+      const alreadyInstalled = state.filters.some(f => f.isPrestigeLegend);
+      if (!alreadyInstalled) {
+        const tier2Def = state.config?.filtrationSystems?.air?.components?.hepaFilter?.tiers?.find(t => t.tier === 2);
+        const maxCondition = (tier2Def?.lifespanGames ?? 15) * 10;
+        const mechAirSlots = [
+          { x: 6 * 16, y: 10 * 16 },
+          { x: 15 * 16, y: 10 * 16 },
+          { x: 24 * 16, y: 10 * 16 },
+          { x: 14 * 16, y: 14 * 16 },
+        ];
+        const freeSlot = mechAirSlots.find(slot =>
+          !state.filters.some(f => f.zone === 'mechanical' && f.x === slot.x && f.y === slot.y)
+        ) ?? mechAirSlots[0];
+        const filterData = {
+          domain: 'air',
+          componentType: 'hepaFilter',
+          tier: 2,
+          x: freeSlot.x,
+          y: freeSlot.y,
+          zone: 'mechanical',
+          condition: maxCondition,
+          maxCondition,
+          efficiency: 1.0,
+          installedDay: state.gameDay ?? 1,
+          purchaseCost: 0,
+          isPrestigeLegend: true,
+        };
+        if (typeof state.addFilter === 'function') {
+          state.addFilter(filterData);
+        } else {
+          state.filters.push({ ...filterData, id: state.nextFilterId++ });
+        }
       }
+      state.pendingPrestigeFilter = null;
     }
   }
 }

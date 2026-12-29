@@ -354,7 +354,28 @@ export class SpriteSystem {
         renderer.restore();
       }
 
+      // Prestige Golden Filters: cosmetic gold shimmer/tint on Tier 4 filters
+      const hasGoldenFilters = !!(state.prestige?.goldenFilters || state.storyFlags?.prestigeGoldenFilters);
+      if (hasGoldenFilters && (filter.tier ?? 1) >= 4 && condState !== 'broken') {
+        const shimmer = Math.sin(now * 3 + i * 1.3) * 0.10 + 0.22;
+        renderer.save();
+        renderer.setAlpha(shimmer);
+        renderer.drawRectScreen(
+          screenX - 1, screenY - 1,
+          spriteSize.w + 2, spriteSize.h + 2,
+          '#ffd700'
+        );
+        renderer.restore();
+      }
+
       this.draw(renderer, spriteName, filter.x, filter.y);
+
+      if (hasGoldenFilters && (filter.tier ?? 1) >= 4 && condState !== 'broken') {
+        renderer.save();
+        renderer.setAlpha(0.18);
+        renderer.drawRectScreen(screenX, screenY, spriteSize.w, spriteSize.h, '#ffec27');
+        renderer.restore();
+      }
 
       // Draw condition indicator bar below filter (4x2 pixel bar with border)
       const ratio = filter.maxCondition > 0 ? filter.condition / filter.maxCondition : 0;

@@ -49,27 +49,34 @@ export class ConsequenceSystem {
 
     // Listen for cross-system cascade events from FiltrationSystem
     this.eventBus.on('system:cascade', (data) => {
+      if (!data?.target) return;
       const severityMap = { low: 1, medium: 2, high: 3 };
       const severityValue = severityMap[data.severity] ?? 1;
       const penalty = severityValue * 5;
 
       // Apply cascade penalty to zone-specific health
       const zdh = this.state.zoneDomainHealth ?? {};
+      let appliedToZone = false;
       for (const zone of ALL_ZONES) {
         if (zdh[zone] && zdh[zone][data.target] !== undefined) {
           zdh[zone][data.target] = Math.max(0, zdh[zone][data.target] - penalty);
+          appliedToZone = true;
         }
       }
       this.state.set('zoneDomainHealth', zdh);
 
-      // Recompute aggregate: use max across protected zones per domain
-      // (cascade penalties applied uniformly, so just read any protected zone)
-      const health = this.state.domainHealth ?? {};
-      const domainKeys = Object.keys(health);
-      for (const d of domainKeys) {
-        const protectedZones = DOMAIN_ZONE_PROTECTION[d] ?? ALL_ZONES;
+      // Update aggregate health for the affected target domain
+      const health = { ...(this.state.domainHealth ?? {}) };
+      if (appliedToZone) {
+        const protectedZones = DOMAIN_ZONE_PROTECTION[data.target] ?? ALL_ZONES;
         const bestZone = protectedZones[0] ?? ALL_ZONES[0];
-        health[d] = zdh[bestZone]?.[d] ?? 100;
+        if (zdh[bestZone]?.[data.target] !== undefined) {
+          health[data.target] = zdh[bestZone][data.target];
+        } else {
+          health[data.target] = Math.max(0, (health[data.target] ?? 100) - penalty);
+        }
+      } else {
+        health[data.target] = Math.max(0, (health[data.target] ?? 100) - penalty);
       }
       this.state.set('domainHealth', health);
 

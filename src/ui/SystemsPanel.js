@@ -435,18 +435,22 @@ export class SystemsPanel {
     const nextTierDef = comp.tiers?.find(t => t.tier === (filter.tier ?? 0) + 1);
     if (!nextTierDef) return null;
 
-    // Check reputation gate
+    // Check reputation gate (Prestige Blueprint Library unlocks T2 from day 1)
+    const blueprintUnlocked = nextTierDef.tier === 2 && this.state.storyFlags?.prestigeBlueprintLibrary;
     const repTiers = this.state.config.reputation?.tiers ?? [];
     const tierUnlockMap = { 2: 'tier2Upgrades', 3: 'tier3Upgrades', 4: 'tier4Upgrades' };
     const unlockKey = tierUnlockMap[nextTierDef.tier];
-    if (unlockKey) {
+    if (unlockKey && !blueprintUnlocked) {
       const isUnlocked = repTiers.some(
         t => this.state.reputation >= t.min && t.unlocks?.includes(unlockKey)
       );
       if (!isUnlocked) return { locked: true, nextTier: nextTierDef.tier, name: nextTierDef.name };
     }
 
-    const cost = Math.max(0, nextTierDef.cost - Math.floor((currentTierDef?.cost ?? 0) * 0.5));
+    const fs = this._getFiltrationSystem();
+    const cost = (fs && typeof fs.getUpgradeCost === 'function')
+      ? fs.getUpgradeCost(filter, nextTierDef.tier)
+      : Math.max(0, nextTierDef.cost - Math.floor((filter.purchaseCost ?? currentTierDef?.cost ?? 0) * 0.5));
     return { locked: false, nextTier: nextTierDef.tier, name: nextTierDef.name, cost, canAfford: this.state.money >= cost };
   }
 

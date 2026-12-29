@@ -53,8 +53,19 @@ export class StateManager {
     this.staffCount = config.startingStaff ?? config.economy?.startingStaff ?? 1;
     this.attendance = 0;
     this.season = 1;
+    this.seasonDay = 1;
     this.eventsSurvived = 0;
     this.championshipHosted = false;
+    this.championshipPhase = null;
+    this.championshipWon = false;
+    this.championshipInning = 0;
+    this.championshipDomainsFailed = false;
+    this.championshipStressMultiplier = 1.0;
+    this.championshipAttendanceOverride = false;
+    this.challengeDayCounter = 0;
+    this.activeChallenge = null;
+    this.completedChallenges = [];
+    this.challengeConstraints = null;
 
     // Story / narrative state
     this.storyChapter = 1;
@@ -323,8 +334,12 @@ export class StateManager {
    * Subject to daily budgeting: max +3 positive and -5 negative per day.
    */
   adjustReputation(delta) {
+    // Apply challenge reputation decay multiplier to negative changes
+    const decayMult = (delta < 0) ? (this.challengeConstraints?.repDecayMultiplier ?? 1.0) : 1.0;
+    const scaledDelta = delta * decayMult;
+
     // Apply daily reputation budgeting caps
-    const budgeted = this._budgetRepChange(delta);
+    const budgeted = this._budgetRepChange(scaledDelta);
     if (budgeted === 0) return;
 
     const old = this.reputation;
@@ -336,7 +351,8 @@ export class StateManager {
 
   /**
    * Apply daily reputation change budgeting.
-   * Caps cumulative positive changes at +3 and negative changes at -5 per day.
+   * Caps cumulative positive changes at +3 and negative changes at -5 per day
+   * (scaled by challenge repDecayMultiplier when active).
    * Excess is silently discarded.
    */
   _budgetRepChange(delta) {
@@ -349,7 +365,8 @@ export class StateManager {
       budget.positive += allowed;
       return allowed;
     } else if (delta < 0) {
-      const cap = 5;
+      const decayMult = this.challengeConstraints?.repDecayMultiplier ?? 1.0;
+      const cap = 5 * decayMult;
       const remaining = cap - Math.abs(budget.negative);
       if (remaining <= 0) return 0;
       const allowed = Math.max(delta, -remaining);
@@ -421,8 +438,23 @@ export class StateManager {
       staffCount: this.staffCount,
       attendance: this.attendance,
       season: this.season,
+      seasonDay: this.seasonDay ?? 1,
       eventsSurvived: this.eventsSurvived,
       championshipHosted: this.championshipHosted,
+      championshipPhase: this.championshipPhase ?? null,
+      championshipWon: this.championshipWon ?? false,
+      championshipInning: this.championshipInning ?? 0,
+      championshipDomainsFailed: this.championshipDomainsFailed ?? false,
+      championshipStressMultiplier: this.championshipStressMultiplier ?? 1.0,
+      championshipAttendanceOverride: this.championshipAttendanceOverride ?? false,
+      challengeDayCounter: this.challengeDayCounter ?? 0,
+      activeChallenge: this.activeChallenge
+        ? { ...this.activeChallenge, ...(this.activeChallenge.modifier ? { modifier: { ...this.activeChallenge.modifier } } : {}) }
+        : null,
+      completedChallenges: Array.isArray(this.completedChallenges)
+        ? this.completedChallenges.map(c => ({ ...c }))
+        : [],
+      challengeConstraints: this.challengeConstraints ? { ...this.challengeConstraints } : null,
       // Story state
       storyChapter: this.storyChapter,
       npcRelationships: { ...this.npcRelationships },
@@ -599,8 +631,24 @@ export class StateManager {
     this.staffCount = data.staffCount ?? this.config.startingStaff ?? 1;
     this.attendance = data.attendance ?? 0;
     this.season = data.season ?? 1;
+    const gamesPerSeason = this.config.gamesPerSeason ?? 80;
+    this.seasonDay = data.seasonDay ?? (((this.gameDay - 1) % gamesPerSeason) + 1);
     this.eventsSurvived = data.eventsSurvived ?? 0;
     this.championshipHosted = data.championshipHosted ?? false;
+    this.championshipPhase = data.championshipPhase ?? null;
+    this.championshipWon = data.championshipWon ?? false;
+    this.championshipInning = data.championshipInning ?? 0;
+    this.championshipDomainsFailed = data.championshipDomainsFailed ?? false;
+    this.championshipStressMultiplier = data.championshipStressMultiplier ?? 1.0;
+    this.championshipAttendanceOverride = data.championshipAttendanceOverride ?? false;
+    this.challengeDayCounter = data.challengeDayCounter ?? 0;
+    this.activeChallenge = data.activeChallenge
+      ? { ...data.activeChallenge, ...(data.activeChallenge.modifier ? { modifier: { ...data.activeChallenge.modifier } } : {}) }
+      : null;
+    this.completedChallenges = Array.isArray(data.completedChallenges)
+      ? data.completedChallenges.map(c => ({ ...c }))
+      : [];
+    this.challengeConstraints = data.challengeConstraints ? { ...data.challengeConstraints } : null;
     // Story state
     this.storyChapter = data.storyChapter ?? 1;
     this.npcRelationships = data.npcRelationships ?? {
